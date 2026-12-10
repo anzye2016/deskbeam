@@ -991,6 +991,19 @@ function cnV(){
              下次打开会读到新的 _audioDev。 */
           _audioDev=m.device||'';
           _paintSrc();
+        }else if(m.type==='state'){
+          /* **服务端状态是权威**：收到就和本地比对，不一致就以它为准重绘。
+             这样即使丢了 screen_paused / screen_resumed 里的某一条，
+             下一次状态下发（或重连时那次）就会自动纠回来 —— 不再需要刷新。 */
+          var _smap={IDLE:'IDLE',NEGOTIATING:'NEGOTIATING',STREAMING:'STREAMING',
+                     PAUSED_SECURE:'PAUSED',NO_SIGNAL:'NOSIGNAL',
+                     RECOVERING:'RECOVERING',CLOSED:'IDLE'};
+          var _want=_smap[m.state];
+          if(_want&&_want!==_uiState){
+            if(_want==='PAUSED')_pausedRenew=performance.now();
+            _clog('ui_state_mirror',_uiState+'->'+_want+' (server:'+m.state+')');
+            _uiGoto(_want,'server:'+m.state);
+          }
         }else if(m.type==='screen_no_signal'){
           _setNoSignal(true);
         }else if(m.type==='screen_paused'){

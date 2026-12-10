@@ -1467,6 +1467,23 @@ class _MediaPipeline:
         self.rtp_ref = None
 
 
+def _push_state(sess, state, why=""):
+    """把服务端状态下行给客户端（不等待、失败只记一笔）。
+
+    客户端以前只能从 screen_paused/resumed 这类**事件流**推断当前状态 ——
+    丢一条就永久不一致，于是又要"刷新才好"。下发状态后客户端可以**镜像**：
+    收到就和自己的比对，不一致就以服务端为准重绘。
+    """
+    try:
+        ws = getattr(sess, "ws", None)
+        if ws is None:
+            return
+        payload = json.dumps({"type": "state", "state": state, "why": why})
+        asyncio.ensure_future(ws.send(payload))
+    except Exception as _e:
+        _swallow("push_state", _e)
+
+
 def _goto(sess, new, why=""):
     """唯一的会话状态转移入口。
 
@@ -1491,6 +1508,7 @@ def _goto(sess, new, why=""):
         if sstate.strict():
             return False
     sess.state = new
+    _push_state(sess, new, why)
     try:
         telemetry.emit(getattr(sess, "sid", None), "state", old=old, new=new, why=why)
     except Exception as _e:
@@ -1837,6 +1855,12 @@ async def _rtp_keyframe_loop(sess, transport):
         last = time.monotonic()
         if sess.rtp is None:
             break
+        if getattr(sess, "secure_paused", False):
+            # 安全桌面期间重建必然失败（ddagrab 被拒），而失败会把 rtp_ref
+            # 清空、退避翻倍，反而拖慢 UAC 结束后的恢复。直接跳过，
+            # 交给 _rtp_capture_loop 在桌面恢复后重建。
+            _gpu_dbg("RTP keyframe request ignored (secure desktop)")
+            continue
         _gpu_dbg("RTP keyframe request -> restarting encoder")
         await _rtp_restart_streamer(sess)
 
@@ -1881,13 +1905,23 @@ def session_health(sess):
         h["reason"] = "no-streamer"
         return h
     try:
-        h["alive"] = bool(s.alive())
-    except Exception:
+        # 用探测契约（权威链：produced 增量 > 进程存在 > 5s 无帧）。
+        # 这里没有两次 produced 采样，所以用后两者；语义与原来的 alive() 一致。
+        _fact = probes.resolve(probes.streamer_process(s), probes.no_frame_recent(s))
+        if _fact.source == "timeout":
+            # 探测全都拿不到 —— 沿用原约定：一次读失败不该触发重建
+            h["alive"] = True
+            h["reason"] = "probe-failed"
+            return h
+        h["alive"] = bool(_fact.value)
+        h["detail"] = _fact.as_dict()
+    except Exception as _e:
+        _swallow("session_health", _e)
         h["alive"] = True
         h["reason"] = "probe-failed"
         return h
     if not h["alive"]:
-        h["reason"] = "exited-or-no-frames"
+        h["reason"] = "exited-or-no-frames via " + str(_fact.source)
     return h
 
 
@@ -1903,6 +1937,27 @@ async def _rtp_capture_loop(sess):
             continue
         ref = getattr(sess, "rtp_ref", None)
         if ref is None or ref[0] is None:
+            # **重启失败会把 rtp_ref 清空** —— 这里原来直接 continue，于是循环
+            # 永远空转，再也建不起传输，只能等客户端重连（实测 UAC：重启撞在
+            # 安全桌面还没关的 1 秒窗口里失败 → 之后 15 秒无画面 → 客户端兜底）。
+            # 所以这里必须**重新拉起**传输，而不是跳过。
+            try:
+                _gpu_dbg("rtp capture: rtp_ref is None -> start_rtp again")
+                _t = await _start_rtp(sess)
+                if _t is not None:
+                    backoff = _RTP_CAP_INTERVAL
+                    _gpu_dbg("rtp capture: start_rtp recovered")
+                    try:
+                        await sess.ws.send(json.dumps({"type": "screen_resumed"}))
+                    except Exception as e:
+                        _swallow("screen_resumed_send_restart", e)
+                else:
+                    _goto(sess, "NO_SIGNAL" if sess.streaming else sess.state,
+                          "capture unavailable (restart)")
+                    backoff = min(_RTP_CAP_BACKOFF_MAX, backoff * 2)
+            except Exception as e:
+                _swallow("cap_start_rtp_again", e)
+                backoff = min(_RTP_CAP_BACKOFF_MAX, backoff * 2)
             continue
         alive = session_health(sess)["alive"]     # 判死规则只在 session_health 里
         if alive:
@@ -2187,72 +2242,8 @@ async def _gpu_sender(sess):
     # polled again, and the client's watchdog had to reconnect instead.
     secure_last = False
 
-    async def _secure_watch():
-        nonlocal secure_last
-        # 交叉验证用的帧计数:安全桌面下 ddagrab 抓不到任何东西,所以
-        # **只要还在出帧,就绝不可能是安全桌面**。
-        _last_prod = -1
-        _last_prod_ts = 0.0
-        _last_paused_send = 0.0
-        while sess.running and not closing.is_set():
-            # 探针必须在**所有传输路径**下都跑。安全桌面(UAC 同意框 / 锁屏 /
-            # Ctrl+Alt+Del)会让每一条路径都拿不到画面:RTP 走的是同一个 DXGI
-            # 桌面复制,切桌面时同样 ACCESS_LOST。客户端也都需要那句说明。
-            # 原条件里带了 `not sess.rtp and not sess.rtp_pending`,
-            # 于是 UDP 模式下切到安全桌面时客户端收不到 screen_paused,
-            # 画面只是莫名冻住 —— 而手机远程恰恰常用 UDP。
-            # **无条件**采样:原来这行是 `if sess.streaming:`，一旦流停(REMOTE 切换、
-            # set_mode{screen:false}、甚至 UAC 期间客户端看门狗重连)就不再更新
-            # secure_last / secure_paused —— UAC 结束后状态卡在 True，客户端一直停在
-            # "已暂停"提示页，只能刷新恢复(实测连续 4 条 entered、一条 left 都没有)。
-            # 采样只是 OpenInputDesktop + GetUserObjectInformation，0.5s 一次可忽略；
-            # 发送仍只在状态变化时发生。
-            # 用探测契约:帧 > 进程 > 桌面名,权威顺序写死在 probes.py(可单测)。
-            # 每条事实带来源+置信度,日志/遥测里能看出"这次是谁说的、多可信"。
-            _st = sess.pipeline.streamer()
-            _prod_now = getattr(_st, "produced", None) if _st is not None else None
-            _dt = (time.monotonic() - _last_prod_ts) if _last_prod_ts else 0.0
-            try:
-                _fact = probes.desktop_secure(_last_prod, _prod_now, _dt)
-                secure = _fact.value
-                if _fact.source != globals().get("_last_sec_src"):
-                    globals()["_last_sec_src"] = _fact.source
-                    _gpu_dbg(f"secure fact: src={_fact.source} conf={_fact.confidence} "
-                             f"value={_fact.value} ({_fact.detail})")
-                    try:
-                        telemetry.emit(getattr(sess, "sid", None), "probe",
-                                       fact="desktop_secure", **(_fact.as_dict()))
-                    except Exception as _e:
-                        _swallow('L2225', _e)
-            except Exception:
-                secure = False
-            if _prod_now is not None:
-                _last_prod = _prod_now
-            _last_prod_ts = time.monotonic()
-            # 状态变化时发一次;之后**安全桌面期间每 3s 重发一次**(续期)。
-            # 客户端把它做成"8s 不续期就自动清" —— 否则服务端一旦在"采集重启
-            # 空窗"里误判一次(此时没有帧可以推翻判定),提示就永久卡住,
-            # 只能刷新页面(实测 2026-11-07)。
-            _chg = secure != secure_last
-            _now3 = time.monotonic()
-            if _chg:
-                secure_last = secure
-                if secure:
-                    _goto(sess, "PAUSED_SECURE", "secure desktop")
-                else:
-                    _goto(sess, "STREAMING" if sess.streaming else "IDLE",
-                          "secure desktop left")
-                _gpu_dbg("secure desktop: " + ("entered" if secure else "left"))
-            if _chg or (secure and _now3 - _last_paused_send >= 3.0):
-                _last_paused_send = _now3
-                try:
-                    await sess.ws.send(json.dumps({
-                        "type": "screen_paused" if secure else "screen_resumed"}))
-                except Exception as e:
-                    _swallow("secure_notify_send", e)
-            await asyncio.sleep(0.5)
 
-    watch_task = asyncio.create_task(_secure_watch())
+    # 看门狗已提升为会话级任务（ws_handler 里创建）
     try:
         while sess.running:
             if sess.streaming and _STREAMING and not sess.rtp and not sess.rtp_pending:
@@ -2353,12 +2344,81 @@ async def _gpu_sender(sess):
         _gpu_dbg(f"gpu sender exception: {e!r}")
     finally:
         closing.set()
-        watch_task.cancel()
         if streamer:
             streamer.close()
             streamer = None
             sess.tcp_streamer = None
 
+
+# ── 会话级安全桌面探针 ────────────────────────────────────────────────
+# **必须挂在 ws_handler 上，不能嵌在 _gpu_sender 里**：UAC 会把采集弄死 →
+# _pause_stream → sender 退出 → finally 取消这个任务 → UAC 结束后没人发
+# screen_resumed，客户端只能等 8 秒过期（实测恢复延迟 8~13 秒，且遥测显示
+# 那次恢复是用户手动 set_mode 触发的，不是看门狗）。
+async def _secure_watch(sess):
+    secure_last = False
+    # 交叉验证用的帧计数:安全桌面下 ddagrab 抓不到任何东西,所以
+    # **只要还在出帧,就绝不可能是安全桌面**。
+    _last_prod = -1
+    _last_prod_ts = 0.0
+    _last_paused_send = 0.0
+    while sess.running:
+        # 探针必须在**所有传输路径**下都跑。安全桌面(UAC 同意框 / 锁屏 /
+        # Ctrl+Alt+Del)会让每一条路径都拿不到画面:RTP 走的是同一个 DXGI
+        # 桌面复制,切桌面时同样 ACCESS_LOST。客户端也都需要那句说明。
+        # 原条件里带了 `not sess.rtp and not sess.rtp_pending`,
+        # 于是 UDP 模式下切到安全桌面时客户端收不到 screen_paused,
+        # 画面只是莫名冻住 —— 而手机远程恰恰常用 UDP。
+        # **无条件**采样:原来这行是 `if sess.streaming:`，一旦流停(REMOTE 切换、
+        # set_mode{screen:false}、甚至 UAC 期间客户端看门狗重连)就不再更新
+        # secure_last / secure_paused —— UAC 结束后状态卡在 True，客户端一直停在
+        # "已暂停"提示页，只能刷新恢复(实测连续 4 条 entered、一条 left 都没有)。
+        # 采样只是 OpenInputDesktop + GetUserObjectInformation，0.5s 一次可忽略；
+        # 发送仍只在状态变化时发生。
+        # 用探测契约:帧 > 进程 > 桌面名,权威顺序写死在 probes.py(可单测)。
+        # 每条事实带来源+置信度,日志/遥测里能看出"这次是谁说的、多可信"。
+        _st = sess.pipeline.streamer()
+        _prod_now = getattr(_st, "produced", None) if _st is not None else None
+        _dt = (time.monotonic() - _last_prod_ts) if _last_prod_ts else 0.0
+        try:
+            _fact = probes.desktop_secure(_last_prod, _prod_now, _dt)
+            secure = _fact.value
+            if _fact.source != globals().get("_last_sec_src"):
+                globals()["_last_sec_src"] = _fact.source
+                _gpu_dbg(f"secure fact: src={_fact.source} conf={_fact.confidence} "
+                         f"value={_fact.value} ({_fact.detail})")
+                try:
+                    telemetry.emit(getattr(sess, "sid", None), "probe",
+                                   fact="desktop_secure", **(_fact.as_dict()))
+                except Exception as _e:
+                    _swallow('L2225', _e)
+        except Exception:
+            secure = False
+        if _prod_now is not None:
+            _last_prod = _prod_now
+        _last_prod_ts = time.monotonic()
+        # 状态变化时发一次;之后**安全桌面期间每 3s 重发一次**(续期)。
+        # 客户端把它做成"8s 不续期就自动清" —— 否则服务端一旦在"采集重启
+        # 空窗"里误判一次(此时没有帧可以推翻判定),提示就永久卡住,
+        # 只能刷新页面(实测 2026-11-07)。
+        _chg = secure != secure_last
+        _now3 = time.monotonic()
+        if _chg:
+            secure_last = secure
+            if secure:
+                _goto(sess, "PAUSED_SECURE", "secure desktop")
+            else:
+                _goto(sess, "STREAMING" if sess.streaming else "IDLE",
+                      "secure desktop left")
+            _gpu_dbg("secure desktop: " + ("entered" if secure else "left"))
+        if _chg or (secure and _now3 - _last_paused_send >= 3.0):
+            _last_paused_send = _now3
+            try:
+                await sess.ws.send(json.dumps({
+                    "type": "screen_paused" if secure else "screen_resumed"}))
+            except Exception as e:
+                _swallow("secure_notify_send", e)
+        await asyncio.sleep(0.5)
 
 async def _pause_stream(sess, reason):
     """GPU 采集拿不到画面时**只是暂停推流**，等客户端看门狗重连重试。
@@ -2391,6 +2451,9 @@ async def ws_handler(websocket):
     )
     sess.sid = sid
     telemetry.emit(sid, "ws_connect", ip=ip, lan=bool(lan))
+    _push_state(sess, sess.state, "connect")
+    # 安全桌面探针与会话同生命周期（不随 _gpu_sender 退出而消失）
+    watch_task = asyncio.create_task(_secure_watch(sess))
 
     # _ffmpeg_ready() re-checks the file so a just-downloaded ffmpeg is
     # picked up. Every connection re-evaluates the GPU path: when ffmpeg is
@@ -2510,6 +2573,7 @@ async def ws_handler(websocket):
         except Exception as _e:
             print(f"  release held error: {_e}")
         _goto(sess, "CLOSED", "disconnect")
+        watch_task.cancel()
         sender_task.cancel()
         # 不再持有电源请求，断开时无需释放
         if sess.rtp or getattr(sess, "rtp_ref", None):
