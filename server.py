@@ -51,6 +51,30 @@ except ImportError:
     def _gpu_dbg(msg):
         pass
 
+import probes
+import session_state as sstate
+
+try:
+    import telemetry
+except Exception:                       # 遥测是纯观测层:缺失/出错都只禁用
+    class _NoTel:
+        @staticmethod
+        def init(*a, **k):
+            return None
+
+        @staticmethod
+        def enabled():
+            return False
+
+        @staticmethod
+        def emit(*a, **k):
+            return None
+
+        @staticmethod
+        def emit_client(*a, **k):
+            return None
+    telemetry = _NoTel()
+
 import websockets
 from websockets.http11 import Response
 from websockets.datastructures import Headers
@@ -263,8 +287,50 @@ def _audit_write(line):
     try:
         with open(AUDIT_LOG, "a", encoding="utf-8") as f:
             f.write(line)
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow('L290', _e)
+
+
+_SWALLOW_LAST = {}
+_SWALLOW_N = {}
+
+
+def _swallow(code, exc=None, every=60.0):
+    """吞掉异常，但**留下痕迹**（同一 code 每 `every` 秒最多一条）。
+
+    这个项目里有大量 `except Exception: pass` —— 很多确实应该吞（清理/关闭/可选
+    功能），但"静默"让真故障消失过：`_secure_watch` 发送失败被吞 → 客户端永远
+    收不到 screen_resumed，排查时毫无线索。
+
+    于是约定：**允许吞，但必须给一个 code**。日志 + 遥测各留一条（限流，不会刷爆）。
+    """
+    now = time.monotonic()
+    _SWALLOW_N[code] = _SWALLOW_N.get(code, 0) + 1
+    if now - _SWALLOW_LAST.get(code, 0.0) < every:
+        return
+    _SWALLOW_LAST[code] = now
+    detail = f" [{code}] x{_SWALLOW_N[code]} {exc!r}" if exc is not None else f" [{code}] x{_SWALLOW_N[code]}"
+    try:
+        print("  swallowed" + detail)
+    except Exception as _e:
+        _swallow('L315', _e)
+    try:
+        _gpu_dbg("swallowed" + detail)
+    except Exception as _e:
+        _swallow('L319', _e)
+    try:
+        telemetry.emit(None, "swallow", code=code, n=_SWALLOW_N[code],
+                       err=(str(exc)[:200] if exc is not None else ""))
+    except Exception as _e:
+        _swallow('L324', _e)
+
+
+_SESS_N = [0]
+
+
+def _next_sid(ip, port):
+    _SESS_N[0] += 1
+    return "%s:%s#%d" % (ip, port, _SESS_N[0])
 
 
 def _audit(event, ip=""):
@@ -273,8 +339,8 @@ def _audit(event, ip=""):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {event} {ip}\n"
     try:
         executor.submit(_audit_write, line)
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow('L342', _e)
 
 
 _LAN_BLOCK_LOGGED = {}
@@ -506,15 +572,15 @@ async def _mouse_flush_task():
 def _write_pid():
     try:
         PID_FILE.write_text(str(os.getpid()))
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow('L575', _e)
 
 
 def _unlink_pid():
     try:
         PID_FILE.unlink(missing_ok=True)
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow('L582', _e)
 
 
 def _kill_old_instances():
@@ -539,8 +605,8 @@ def _kill_old_instances():
              f"{{Stop-Process -Id $_.OwningProcess -Force}}}}}}"],
             capture_output=True, creationflags=0x08000000, timeout=15,
         )
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow('L608', _e)
 
 
 def _truncate_log(max_bytes=256 * 1024):
@@ -548,8 +614,8 @@ def _truncate_log(max_bytes=256 * 1024):
         if LOG_FILE.is_file() and LOG_FILE.stat().st_size > max_bytes:
             lines = LOG_FILE.read_text(encoding="utf-8").splitlines()
             LOG_FILE.write_text("\n".join(lines[-len(lines) // 2:]) + "\n", encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow('L617', _e)
 
 
 def _redirect_log():
@@ -851,8 +917,8 @@ async def http_handler(connection, request):
         _audit("SHUTDOWN", _real_ip(request.headers, connection.remote_address[0] if connection.remote_address else ""))
         try:
             PID_FILE.unlink(missing_ok=True)
-        except Exception:
-            pass
+        except Exception as _e:
+            _swallow('L920', _e)
         _server.close()
         return Response(200, "OK", Headers({"Content-Type": "text/plain"}), b"Server shutting down...")
 
@@ -938,20 +1004,20 @@ def _release_held():
         for k in list(_HELD_KEYS):
             try:
                 key_up(k)
-            except Exception:
-                pass
+            except Exception as _e:
+                _swallow('L1007', _e)
         _HELD_KEYS.clear()
         for c in list(_HELD_BTNS):
             try:
                 _MOUSE_CMDS[_MOUSE_BTN_UP[c]]()
-            except Exception:
-                pass
+            except Exception as _e:
+                _swallow('L1013', _e)
         _HELD_BTNS.clear()
         for k in ("ctrl", "shift", "alt", "win"):
             try:
                 key_up(k)
-            except Exception:
-                pass
+            except Exception as _e:
+                _swallow('L1019', _e)
         print("  released held inputs on disconnect")
     except Exception as e:
         print(f"  release held failed: {e}")
@@ -1046,8 +1112,8 @@ async def _close_lan_conns():
     for ws in victims:
         try:
             await ws.close(1008, "LAN access disabled")
-        except Exception:
-            pass
+        except Exception as _e:
+            _swallow('L1115', _e)
     if victims:
         print(f"  lan_access off: closed {len(victims)} LAN connection(s)")
 
@@ -1076,8 +1142,8 @@ def _set_nodelay(websocket):
         sock = websocket.transport.get_extra_info("socket")
         if sock is not None:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow('L1145', _e)
 
 
 async def ws_cmd_handler(websocket):
@@ -1159,8 +1225,8 @@ async def ws_cmd_handler(websocket):
                                     if done:
                                         try:
                                             path.unlink(missing_ok=True)
-                                        except Exception:
-                                            pass
+                                        except Exception as _e:
+                                            _swallow('L1228', _e)
                             _task = asyncio.create_task(_transcribe_full(wav_path))
                             _BACKGROUND_TASKS.add(_task)
                             _task.add_done_callback(_BACKGROUND_TASKS.discard)
@@ -1296,8 +1362,8 @@ def _rtp_audio_device(sess, dev):
             return
         asyncio.run_coroutine_threadsafe(
             ws.send(json.dumps({"type": "audio_device", "device": dev or ""})), loop)
-    except Exception:
-        pass
+    except Exception as _e:
+        _swallow('L1365', _e)
 
 
 def _rtp_sync_pacer(sess):
@@ -1401,6 +1467,37 @@ class _MediaPipeline:
         self.rtp_ref = None
 
 
+def _goto(sess, new, why=""):
+    """唯一的会话状态转移入口。
+
+    非法转移默认**记警告 + 遥测但仍然执行**（生产环境不能因为状态机判断错就停推流）；
+    设 `DESKBEAM_STATE_STRICT=1` 时拒绝，供单测/开发期暴露"某条路径的假设和实际不符"。
+    """
+    old = getattr(sess, "state", None)
+    if old is None or old == new:
+        sess.state = new
+        return True
+    ok, detail = sstate.legality(old, new)
+    if not ok:
+        try:
+            _gpu_dbg(f"state illegal: {detail} (why={why})")
+        except Exception as _e:
+            _swallow('L1484', _e)
+        try:
+            telemetry.emit(getattr(sess, "sid", None), "state_illegal",
+                           old=old, new=new, why=why, detail=detail)
+        except Exception as _e:
+            _swallow('L1489', _e)
+        if sstate.strict():
+            return False
+    sess.state = new
+    try:
+        telemetry.emit(getattr(sess, "sid", None), "state", old=old, new=new, why=why)
+    except Exception as _e:
+        _swallow('L1496', _e)
+    return True
+
+
 class _VideoSession:
     """Per-connection video-channel state shared by the sender pipelines."""
 
@@ -1409,6 +1506,7 @@ class _VideoSession:
         # （那些赋值走下面的 property 代理）。
         self.pipeline = _MediaPipeline()
         self.ws = websocket
+        self.sid = None
         self.loop = asyncio.get_running_loop()
         self.lan = lan
         self.fps = fps
@@ -1418,17 +1516,13 @@ class _VideoSession:
         self.maxrate = maxrate
         self.bufsize = bufsize
         self.ice_servers = ice_servers
-        self.running = True
-        self.streaming = False
+        # 会话状态（唯一真源）。running/streaming/secure_paused/no_signal 都是它的
+        # 派生属性（见下面的 property），不再单独存 —— 以前这几个布尔必须人工保持
+        # 一致，任何一处过期就会级联出"提示卡死 / 采集不重启"。
+        self.state = "IDLE"
         self.rtp = None
         self.rtp_pending = False
-        # 安全桌面(UAC/锁屏)状态。由 _gpu_sender 里的 _secure_watch 维护,给
-        # _rtp_capture_loop 用 —— 两个函数在不同作用域(secure_last 是局部变量,
-        # 跨不过去),所以状态必须挂在 sess 上。
-        self.secure_paused = False
-        # 采集曾因「无活动显示输出」失败并向客户端推过 screen_no_signal；
-        # 采集重新 alive 时要补一句 screen_resumed，否则客户端永远停在无信号态。
-        self.no_signal = False
+        # secure_paused / no_signal 现在都是 self.state 的派生属性（见下）。
         self.rtp_ref = None
         # 非 RTP 路径当前占用的 GPUStreamer,由 _gpu_sender 维护。set_mode 切
         # RTP 时先等它让位(见 ws_handler),避免两套 ffmpeg 并抢 NVENC/DXGI。
@@ -1449,6 +1543,23 @@ class _VideoSession:
         self._base_cq = cq
         self._base_maxrate = maxrate
         self._base_bufsize = bufsize
+
+    # ── 由 state 派生的只读属性（替代原来的布尔字段）──
+    @property
+    def running(self):
+        return self.state != "CLOSED"
+
+    @property
+    def streaming(self):
+        return self.state in sstate.STREAMING_LIKE
+
+    @property
+    def secure_paused(self):
+        return self.state == "PAUSED_SECURE"
+
+    @property
+    def no_signal(self):
+        return self.state == "NO_SIGNAL"
 
     # ── 媒体管线字段代理：真实状态在 self.pipeline 里，调用点不用改 ──
     @property
@@ -1575,9 +1686,9 @@ async def _start_rtp(sess):
         # 告诉客户端,别让它对着一个空白页无限重试还以为是网络问题。
         try:
             await sess.ws.send(json.dumps({"type": "screen_no_signal"}))
-            sess.no_signal = True
-        except Exception:
-            pass
+            _goto(sess, "NO_SIGNAL", "capture unavailable")
+        except Exception as _e:
+            _swallow('L1690', _e)
         return None
 
     ref = [streamer]
@@ -1585,8 +1696,8 @@ async def _start_rtp(sess):
     async def _rtp_send(data):
         try:
             await sess.ws.send(data)
-        except Exception:
-            pass
+        except Exception as e:
+            _swallow("rtp_send", e)
 
     if sess.rtp_keyframe is None:
         sess.rtp_keyframe = asyncio.Event()
@@ -1611,8 +1722,8 @@ async def _start_rtp(sess):
         # 协商都起不来就没必要留着占 DXGI/NVENC 的采集进程。
         try:
             streamer.close()
-        except Exception:
-            pass
+        except Exception as e:
+            _swallow("streamer_close", e)
         raise
     # 只有 offer 真正建好后再挂到 sess:期间 sess.rtp_pending 让 TCP sender 保持空闲,
     # 失败时 sess.rtp 仍为 None,不会把 _gpu_sender 永久挡在门外。
@@ -1799,12 +1910,13 @@ async def _rtp_capture_loop(sess):
             if getattr(sess, "no_signal", False):
                 # 采集回来了（显示器唤醒 / 线插回去 / 虚拟显示器就绪）。客户端那个半死的
                 # <video> 元素只能靠重建救回来，所以补一句让它动手。
-                sess.no_signal = False
+                _goto(sess, "STREAMING" if sess.streaming else "IDLE",
+                  "capture resumed")
                 _gpu_dbg("rtp capture recovered -> screen_resumed")
                 try:
                     await sess.ws.send(json.dumps({"type": "screen_resumed"}))
-                except Exception:
-                    pass
+                except Exception as e:
+                    _swallow("screen_resumed_send", e)
             continue
         _gpu_dbg("rtp capture died (secure desktop left?) -> restarting streamer")
         try:
@@ -1855,11 +1967,12 @@ async def _rtp_wait_capture(sess, websocket):
             sess.rtp_pending = False
         if transport is not None:
             _gpu_dbg("rtp wait-capture: capture available -> screen_resumed")
-            sess.no_signal = False
+            _goto(sess, "STREAMING" if sess.streaming else "IDLE",
+                  "capture resumed")
             try:
                 await websocket.send(json.dumps({"type": "screen_resumed"}))
-            except Exception:
-                pass
+            except Exception as e:
+                _swallow("screen_resumed_send_wait", e)
             return
 
 
@@ -2094,63 +2207,49 @@ async def _gpu_sender(sess):
             # "已暂停"提示页，只能刷新恢复(实测连续 4 条 entered、一条 left 都没有)。
             # 采样只是 OpenInputDesktop + GetUserObjectInformation，0.5s 一次可忽略；
             # 发送仍只在状态变化时发生。
-            if True:    # 无条件采样(见上)
-                try:
-                    secure = is_secure_desktop()
-                    # 诊断只记**变化**:每 0.5s 一条会把日志刷爆(实测一天几十 MB)。
-                    # 只在判定结果变化时记一行,足够回溯那次误判。
+            # 用探测契约:帧 > 进程 > 桌面名,权威顺序写死在 probes.py(可单测)。
+            # 每条事实带来源+置信度,日志/遥测里能看出"这次是谁说的、多可信"。
+            _st = sess.pipeline.streamer()
+            _prod_now = getattr(_st, "produced", None) if _st is not None else None
+            _dt = (time.monotonic() - _last_prod_ts) if _last_prod_ts else 0.0
+            try:
+                _fact = probes.desktop_secure(_last_prod, _prod_now, _dt)
+                secure = _fact.value
+                if _fact.source != globals().get("_last_sec_src"):
+                    globals()["_last_sec_src"] = _fact.source
+                    _gpu_dbg(f"secure fact: src={_fact.source} conf={_fact.confidence} "
+                             f"value={_fact.value} ({_fact.detail})")
                     try:
-                        from platform_api import _input_desktop_state as _ids
-                        _nm, _er = _ids()
-                        _sig = (str(_nm), _er, bool(secure))
-                        if _sig != globals().get("_last_probe_sig"):
-                            globals()["_last_probe_sig"] = _sig
-                            _gpu_dbg(f"secure probe: name={_nm!r} err={_er} -> secure={secure}")
-                    except Exception:
-                        pass
-                except Exception:
-                    secure = False
-                # 交叉验证:安全桌面下 ddagrab 抓不到任何东西,所以**只要还在出帧,
-                # 就绝不可能是安全桌面**。
-                # 背景:服务进程是 High 完整性(exe 标了 High),此时 OpenInputDesktop
-                # 可能返回 ERROR_ACCESS_DENIED(5),而现有实现把这个拒绝当成"安全
-                # 桌面" —— 于是每个新会话第一条采样就判 True,客户端永远停在
-                # "已暂停"(实测:UAC 结束后 entered 不再有 left,而 stats 显示
-                # fps=55 正常出帧,现场探 is_secure_desktop() 却是 False)。
+                        telemetry.emit(getattr(sess, "sid", None), "probe",
+                                       fact="desktop_secure", **(_fact.as_dict()))
+                    except Exception as _e:
+                        _swallow('L2225', _e)
+            except Exception:
+                secure = False
+            if _prod_now is not None:
+                _last_prod = _prod_now
+            _last_prod_ts = time.monotonic()
+            # 状态变化时发一次;之后**安全桌面期间每 3s 重发一次**(续期)。
+            # 客户端把它做成"8s 不续期就自动清" —— 否则服务端一旦在"采集重启
+            # 空窗"里误判一次(此时没有帧可以推翻判定),提示就永久卡住,
+            # 只能刷新页面(实测 2026-11-07)。
+            _chg = secure != secure_last
+            _now3 = time.monotonic()
+            if _chg:
+                secure_last = secure
+                if secure:
+                    _goto(sess, "PAUSED_SECURE", "secure desktop")
+                else:
+                    _goto(sess, "STREAMING" if sess.streaming else "IDLE",
+                          "secure desktop left")
+                _gpu_dbg("secure desktop: " + ("entered" if secure else "left"))
+            if _chg or (secure and _now3 - _last_paused_send >= 3.0):
+                _last_paused_send = _now3
                 try:
-                    _st = sess.pipeline.streamer()
-                    _prod = getattr(_st, "produced", None) if _st is not None else None
-                    if _prod is not None and secure:
-                        _now2 = time.monotonic()
-                        if _prod != _last_prod:
-                            _last_prod = _prod
-                            _last_prod_ts = _now2
-                        # 注意必须是独立的 if,不能是 elif:帧在流时 _prod 每 0.5s
-                        # 都在变,走 if 分支后就永远到不了 elif —— 那样交叉验证只在
-                        # "帧停了"时才生效,而我们要的恰恰是"帧在流 ⇒ 不是安全桌面"。
-                        if _now2 - _last_prod_ts < 1.5:
-                            _gpu_dbg("secure desktop: overridden by live frames "
-                                     f"(produced={_prod})")
-                            secure = False
-                except Exception:
-                    pass
-                # 状态变化时发一次;之后**安全桌面期间每 3s 重发一次**(续期)。
-                # 客户端把它做成"8s 不续期就自动清" —— 否则服务端一旦在"采集重启
-                # 空窗"里误判一次(此时没有帧可以推翻判定),提示就永久卡住,
-                # 只能刷新页面(实测 2026-11-07)。
-                _chg = secure != secure_last
-                _now3 = time.monotonic()
-                if _chg:
-                    secure_last = secure
-                    sess.secure_paused = secure
-                    _gpu_dbg("secure desktop: " + ("entered" if secure else "left"))
-                if _chg or (secure and _now3 - _last_paused_send >= 3.0):
-                    _last_paused_send = _now3
-                    try:
-                        await sess.ws.send(json.dumps({
-                            "type": "screen_paused" if secure else "screen_resumed"}))
-                    except Exception:
-                        pass
+                    await sess.ws.send(json.dumps({
+                        "type": "screen_paused" if secure else "screen_resumed"}))
+                except Exception as e:
+                    _swallow("secure_notify_send", e)
             await asyncio.sleep(0.5)
 
     watch_task = asyncio.create_task(_secure_watch())
@@ -2279,6 +2378,7 @@ async def ws_handler(websocket):
     ip = _real_ip(websocket.request.headers, websocket.remote_address[0] if websocket.remote_address else "")
     _audit("WS CONNECT", ip)
     lan = _is_lan(ip)
+    sid = _next_sid(ip, websocket.remote_address[1] if websocket.remote_address else 0)
     sess = _VideoSession(
         websocket, lan,
         _pick_int(lan, "max_fps", "max_fps_lan", MAX_FPS),
@@ -2289,6 +2389,8 @@ async def ws_handler(websocket):
         _pick(lan, "bufsize", "bufsize_lan", "6M", "40M"),
         _cfg.get("ice_servers", []),
     )
+    sess.sid = sid
+    telemetry.emit(sid, "ws_connect", ip=ip, lan=bool(lan))
 
     # _ffmpeg_ready() re-checks the file so a just-downloaded ffmpeg is
     # picked up. Every connection re-evaluates the GPU path: when ffmpeg is
@@ -2330,7 +2432,8 @@ async def ws_handler(websocket):
                     if sess.rtp and fmt != "rtp":
                         await _close_rtp(sess)
                 _was_streaming = sess.streaming
-                sess.streaming = msg.get("screen", False)
+                _goto(sess, "STREAMING" if msg.get("screen", False) else "IDLE",
+                      "set_mode")
                 if sess.streaming and not _was_streaming:
                     _wake_display()      # 刚开始推流：把可能已休眠的显示器戳醒
                 sess.rtp_pending = sess.streaming and msg.get("format") == "rtp" and RTPVideoTransport is not None
@@ -2380,8 +2483,15 @@ async def ws_handler(websocket):
                 # "服务端没发 offer" / "客户端没答" / "ICE 卡住" 的办法。
                 try:
                     _gpu_dbg(f"client[{ip}]: {msg.get('ev', '')} {msg.get('d', '')}")
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _swallow('L2486', _e)
+            elif cmd == "telemetry":
+                # 客户端每 5s 的完整状态快照（带 seq）。结构化落盘后，
+                # 偶发故障可以两端时间线直接对齐，不用再靠猜。
+                try:
+                    telemetry.emit_client(sid, msg)
+                except Exception as _e:
+                    _swallow('L2493', _e)
             elif cmd == "bitrate_adapt":
                 tier = max(0, min(2, int(msg.get("tier", 0))))
                 if tier != sess._bitrate_tier:
@@ -2399,7 +2509,7 @@ async def ws_handler(websocket):
             await asyncio.to_thread(_release_held)
         except Exception as _e:
             print(f"  release held error: {_e}")
-        sess.running = False
+        _goto(sess, "CLOSED", "disconnect")
         sender_task.cancel()
         # 不再持有电源请求，断开时无需释放
         if sess.rtp or getattr(sess, "rtp_ref", None):
@@ -2501,6 +2611,10 @@ def _sweep_stray_ffmpeg():
 
 
 async def main():
+    try:
+        telemetry.init(_cfg.get("telemetry", True))
+    except Exception as _e:
+        _swallow('L2616', _e)
     _ensure_firewall()
     _sweep_stray_ffmpeg()
     global _CERT_FINGERPRINT

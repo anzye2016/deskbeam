@@ -44,12 +44,39 @@ function _clog(ev,extra){
 }
 /* 每次主动关 WS 都记原因 —— 频繁重连会让服务端每来一个新会话就重新判一次安全桌面，
    形成"重连→误判→screen_paused→再重连"的循环，必须知道是谁在关。 */
-function _logClose(why){_clog('ws_close',why+' paused='+_paused+' noSig='+_noSig+' frames='+_frameN);}
+function _logClose(why){
+  _clog('ws_close',why+' paused='+_paused+' noSig='+_noSig+' frames='+_frameN);
+  if(typeof _telemetryEvent==='function')_telemetryEvent('ws_close',{why:why,paused:_paused,noSig:_noSig,frames:_frameN});
+}
 var _frameN=0;
-setInterval(function(){
+/* 结构化遥测快照：每 5s 一条**完整状态**，带 seq 以便服务端发现丢包。
+   比一句"有点卡"有用得多 —— 缺哪一条也能从前后两条推断出来。
+   kind 固定为 snapshot；关键事件另发（_telemetryEvent）。 */
+var _telSeq=0,_wsOpenedAt=0;
+function _telSnapshot(){
   if(!(_so||_gm))return;
-  _clog('frames','n='+_frameN+' paused='+_paused+' noSig='+_noSig+' rtpMode='+_rtpMode+' vdSrc='+!!(document.getElementById('vd')&&document.getElementById('vd').srcObject));
-},5000);
+  var now=performance.now();
+  try{
+    sendCmd({type:'telemetry',kind:'snapshot',seq:++_telSeq,t:Math.round(now),
+      state:_uiState,
+      paused:_paused,noSig:_noSig,rtpMode:_rtpMode,
+      frames:_frameN,frameAge:Math.round(now-(_lastFrameAt||now)),
+      pc:(_pc?_pc.connectionState:null),ice:(_pc?_pc.iceConnectionState:null),
+      wsAge:Math.round(now-(_wsOpenedAt||now)),
+      stall:_stallStage,fail:_failStreak,
+      nego:Math.round(Math.max(0,(_mediaDeadline||0)-now)),
+      ver:APPJS_VER,audio:_audioOn,jb:(typeof _jbTarget==='number'?_jbTarget:null),
+      loss:(_rtp&&_rtp.loss)||0,rtt:(typeof _lat==='number'?Math.round(_lat):null)});
+  }catch(_){}
+}
+setInterval(_telSnapshot,5000);
+function _telemetryEvent(kind,extra){
+  try{
+    var m={type:'telemetry',kind:kind,seq:++_telSeq,t:Math.round(performance.now())};
+    if(extra)for(var k in extra)m[k]=extra[k];
+    sendCmd(m);
+  }catch(_){}
+}
 function _focusTouch(){
   var id = (typeof _gm!=='undefined' && _gm && document.getElementById('gta')) ? 'gta' : 'ta';
   setTimeout(function(){
@@ -932,7 +959,9 @@ function cnV(){
     /* 重连后把两种覆盖提示都清掉。以前只清 _paused，如果卡的是
        "未检测到活动显示输出"(_noSig)，重连不会收掉它。 */
     _setPaused(false);_setNoSignal(false);
+    _wsOpenedAt=performance.now();
     _clog('hello','appjs='+APPJS_VER);
+    _telemetryEvent('ws_open',{ver:APPJS_VER});
     if(_so||_gm)sm(true);
   };
   wsV.onclose=function(){_reconOrLogin('vid',cnV);};
@@ -1449,44 +1478,89 @@ var _NEGO_MS=13000;
 /* 安全桌面(UAC / 锁屏)提示:服务端看到输入桌面切成 Winlogon 就下发
    screen_paused——此时采集根本不可能成功,重连也是白连,所以暂停期间直接
    禁用下面的停滞看门狗,画面停在最后一帧并叠一行文字说明"不是真卡"。 */
-var _paused=false,_pausedRenew=0;
-function _setPaused(on){
-  /* 服务端在安全桌面期间每 3s 续期一次(见 server.py::_secure_watch)。
-     8s 没续期就自动清 —— 服务端判定偶发误判(High 完整性下 OpenInputDesktop
-     时好时坏)时,提示不会永久卡住,不需要刷新页面。 */
-  if(on)_pausedRenew=performance.now();
-  if(_paused===on)return;
-  _paused=on;
+/* ── 客户端媒体状态机（与服务端 session_state.py 对齐的镜像）─────────────
+   历史问题：`_paused`(安全桌面) 和 `_noSig`(无显示输出) 抢同一个 #pmsg 元素，
+   两者可以同时为真 → 提示内容由"最后写入者"决定；而且各自 20/11 处引用，
+   必须人工保持一致。现在收敛成一个状态、一个渲染者。
+
+   状态：IDLE / NEGOTIATING / STREAMING / PAUSED / NOSIGNAL / RECOVERING
+   转移故意略宽 —— 挡住"绝对不该发生"的组合，而不是穷举业务流。 */
+var _uiState='IDLE',_uiSince=0,_uiWhy='';
+var _uiAllowed={
+  IDLE:['NEGOTIATING','STREAMING','PAUSED','NOSIGNAL'],
+  NEGOTIATING:['STREAMING','PAUSED','NOSIGNAL','IDLE'],
+  STREAMING:['PAUSED','NOSIGNAL','RECOVERING','IDLE'],
+  PAUSED:['STREAMING','NEGOTIATING','NOSIGNAL','RECOVERING','IDLE'],
+  NOSIGNAL:['NEGOTIATING','STREAMING','PAUSED','IDLE'],
+  RECOVERING:['STREAMING','NEGOTIATING','PAUSED','NOSIGNAL','IDLE']
+};
+function _uiLegal(from,to){
+  if(from===to)return true;
+  var t=_uiAllowed[from];
+  return !!(t&&t.indexOf(to)>=0);
+}
+/* 唯一的提示渲染入口：只有它能碰 #pmsg 的内容和 class。 */
+function _uiPaint(){
   var el=document.getElementById('pmsg');
   if(!el){
     /* 页面可能是改动前的缓存(没有这个节点):按需创建,别让提示静默消失。 */
     var ta=document.getElementById('ta');
     if(ta){el=document.createElement('div');el.id='pmsg';el.className='screen-msg';ta.appendChild(el);}
   }
-  if(el)el.className='screen-msg'+(on?' on':'');
-  if(on)_lastFrameAt=performance.now();
-}
-/* 「无活动显示输出」提示。服务端采集建立不起来时会推 screen_no_signal ——
-   **注意措辞要通用**:可能是 HDMI/DP 线没插、显示器断电、也可能是没有接显示器
-   (需要虚拟显示器或 EDID 假负载)。别写死 HDMI。 */
-var _noSig=false;
-function _setNoSignal(on){
-  if(_noSig===on)return;
-  _noSig=!!on;
-  var el=document.getElementById('pmsg');
-  if(!el){
-    var ta=document.getElementById('ta');
-    if(ta){el=document.createElement('div');el.id='pmsg';el.className='screen-msg';ta.appendChild(el);}
-  }
   if(!el)return;
-  if(on){
+  if(_uiState==='PAUSED'){
+    el.innerHTML='<b>安全桌面</b><br>检测到 UAC / 锁屏，画面已暂停<br>请在电脑上完成操作';
+    el.className='screen-msg on';
+    _lastFrameAt=performance.now();   /* 暂停期间别让帧停滞看门狗误判 */
+  }else if(_uiState==='NOSIGNAL'){
     el.innerHTML='<b>未检测到活动显示输出</b><br>'
       +'请检查显示输出的连接与电源；<br>'
       +'若无物理显示器，可启用虚拟显示器或使用 EDID 假负载';
     el.className='screen-msg on';
+    _lastFrameAt=performance.now();
   }else{
     el.innerHTML='';
     el.className='screen-msg';
+  }
+}
+function _uiGoto(to,why){
+  why=why||'';
+  if(to===_uiState)return true;
+  if(!_uiLegal(_uiState,to)){
+    _clog('ui_state_illegal',_uiState+'->'+to+' ('+why+')');
+  }
+  var old=_uiState;
+  _uiState=to;_uiWhy=why;_uiSince=performance.now();
+  _uiPaint();
+  _clog('ui_state',old+'->'+to+' ('+why+')');
+  return true;
+}
+/* 派生只读属性（旧读点继续工作）。用 defineProperty 让它们不可写。 */
+var _pausedRenew=0;
+Object.defineProperty(window,'_paused',{get:function(){return _uiState==='PAUSED';}});
+Object.defineProperty(window,'_noSig',{get:function(){return _uiState==='NOSIGNAL';}});
+/* 安全桌面状态下服务端会续期；8s 不续期自动清（见上面的定时器）。 */
+function _setPaused(on){
+  /* 服务端在安全桌面期间每 3s 续期一次(见 server.py::_secure_watch)。
+     8s 没续期就自动清 —— 服务端判定偶发误判(High 完整性下 OpenInputDesktop
+     时好时坏)时,提示不会永久卡住,不需要刷新页面。 */
+  if(on){
+    _pausedRenew=performance.now();
+    _uiGoto('PAUSED','screen_paused');
+  }else if(_uiState==='PAUSED'){
+    /* 只在自己确实是 PAUSED 时才回落，避免把 NOSIGNAL 覆盖成 STREAMING。 */
+    _uiGoto(_so?'STREAMING':'IDLE','screen_resumed');
+  }
+}
+/* 「无活动显示输出」提示。服务端采集建立不起来时会推 screen_no_signal ——
+   **注意措辞要通用**:可能是 HDMI/DP 线没插、显示器断电、也可能是没有接显示器
+   (需要虚拟显示器或 EDID 假负载)。别写死 HDMI。 */
+function _setNoSignal(on){
+  if(on){
+    _uiGoto('NOSIGNAL','screen_no_signal');
+  }else if(_uiState==='NOSIGNAL'){
+    /* 同理：只清自己那一份，别抢 PAUSED。 */
+    _uiGoto(_so?'STREAMING':'IDLE','screen_resumed');
   }
 }
 /* 媒体路径重建:连接与输入通道全部保留,只把视频管线重来一遍。
@@ -1521,6 +1595,7 @@ function _rebuildVideoEl(){
 /* 13s 协商超时:先打诊断再回退。区分"没收到轨"和"有轨没帧"。 */
 function _negoTimeout(){
   _clog('nego_timeout','rtpMode='+_rtpMode+' pc='+(_pc?_pc.connectionState:'-'));
+  _telemetryEvent('nego_timeout',{mode:_rtpMode,pc:(_pc?_pc.connectionState:null),ice:(_pc?_pc.iceConnectionState:null)});
   try{
     var recv=(_pc&&_pc.getReceivers)?_pc.getReceivers():[];
     var vd=document.getElementById('vd');
@@ -1557,6 +1632,7 @@ setInterval(function(){
        偶发误判时提示不会永久卡住,不需要刷新页面。恢复画面交给帧停滞看门狗。 */
     console.warn('screen_paused expired (no renewal in 8s)');
     _clog('paused_expired','no renewal 8s');
+    _telemetryEvent('paused_expired',{age:Math.round(performance.now()-_pausedRenew)});
     _setPaused(false);
   }
 },1000);
