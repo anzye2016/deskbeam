@@ -1305,13 +1305,20 @@ class _FrameDropper:
 
 
 def _scale_rate(s, factor):
-    """Scale a rate string like '40M' by a numeric factor, rounding to int."""
-    s = str(s).strip().upper()
-    if s.endswith('M'):
-        return str(max(1, int(int(s[:-1]) * factor))) + "M"
-    if s.endswith('K'):
-        return str(max(1, int(int(s[:-1]) * factor))) + "K"
-    return str(max(1, int(int(s) * factor)))
+    """Scale a rate string like '40M' / '2.2M' by a numeric factor.
+
+    旧实现用 int(s[:-1]) —— 遇到本机 WAN 配置的 '2.2M' 会 ValueError，
+    在 _rtp_restart_streamer -> rtp_params 处把 RTP 档位切换弄崩。
+    统一走 float 解析（_rate_to_bps 已支持 M/K 与小数）。
+    """
+    bps = _rate_to_bps(s) * float(factor)
+    if bps <= 0:
+        return "1"
+    if bps >= 1_000_000:
+        return ("%.3f" % (bps / 1_000_000)).rstrip('0').rstrip('.') + 'M'
+    if bps >= 1_000:
+        return str(max(1, int(round(bps / 1_000)))) + 'K'
+    return str(max(1, int(round(bps))))
 
 
 def _rate_to_bps(s):
