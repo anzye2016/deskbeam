@@ -107,8 +107,7 @@ class NVENCStreamTrack(MediaStreamTrack):
         # 音频的时间戳来自样本计数(= 硬件时钟),所以只有视频会漂。
         # 实测(每 4s 丢 15 帧 + 一次 0.8s 重建,2.5s+0.8s=3.3s):
         #   帧计数时钟 → 传输层音画偏移 3277ms;锚定时钟 → 3ms。
-        # 复现/对照见 tests/av_sync_probe.py(--fix 切换两种时钟)。
-        #
+                #
         # 注意 pts 只从交付时刻推导,不保证严格递增(同一毫秒内可能连出两帧),
         # 故下面用 _last_pts 强制单调。
         self._t0 = None
@@ -158,12 +157,10 @@ class RTPVideoTransport:
     standard RTP/UDP with browser-native loss recovery."""
 
     def __init__(self, ws_send, streamer_ref, fps, ice_servers=None, on_keyframe=None,
-                 pacer_bps=0, audio=None, on_audio_device=None):
+                 pacer_bps=0):
         self._ws_send = ws_send
         self._streamer_ref = streamer_ref
         self._on_keyframe = on_keyframe
-        self._on_audio_device = on_audio_device
-        self.audio_track = None
         from aiortc import RTCIceServer
         from aiortc.rtcconfiguration import RTCConfiguration
         # 显式传入 iceServers(空列表也传):aiortc 在 iceServers=None 时会回退到
@@ -190,27 +187,8 @@ class RTPVideoTransport:
         self._hook_keyframe_requests()
         self._pacer = None
         self._pacer_bps = 0
-        # 音频必须先于 pacer 装上:pacer 需要知道音频的 SSRC 才能把音频包排除
-        # 在外(见 _install_pacer)。
-        if audio:
-            self._add_audio(audio)
         self._install_pacer(pacer_bps)
         self._closed = False
-
-    def _add_audio(self, cfg):
-        try:
-            import audio_stream
-        except Exception as e:
-            print(f"  RTP audio unavailable: {e!r}")
-            return
-        try:
-            self.audio_track = audio_stream.start_audio_track(
-                cfg, on_device=self._on_audio_device)
-            if self.audio_track is not None:
-                self._pc.addTrack(self.audio_track)
-        except Exception as e:
-            print(f"  RTP audio failed: {e!r}")
-            self.audio_track = None
 
     def set_pacer_bps(self, bps):
         """运行期改发送 pacer 的目标码率。码率分档会重建编码器,重建后的实际
@@ -226,46 +204,23 @@ class RTPVideoTransport:
         p.set_bps(bps)
         print(f"  RTP pacer: {bps / 1e6:.1f} Mbps")
 
-    def _audio_ssrc(self):
-        """当前音频 sender 的 SSRC(没有音轨则为 None)。"""
-        try:
-            for tr in self._pc.getTransceivers():
-                if tr.kind == "audio" and tr.sender is not None:
-                    return getattr(tr.sender, "_ssrc", None)
-        except Exception:
-            pass
-        return None
-
     def _install_pacer(self, bps):
-        """包装 DTLS transport 的 _send_rtp,让出包过一个令牌桶。opt-in:
-        bps<=0 不装(默认)。
-
-        **音频包必须绕过 pacer**。`_send_rtp` 是音视频共用的,而 pacer 是内联
-        sleep 的 —— 一个视频 I 帧(~180 个包)会把这几百毫秒内到达的音频包一起
-        压在它后面,每个 GOP 抖一次,听感就是"断续、像抽帧"。音频总码率只有
-        128kbps,根本不需要平滑,直接放行最稳。"""
+        """包装 DTLS transport 的 _send_rtp，让出包过一个令牌桶（opt-in：bps<=0 不装）。"""
         if not bps or bps <= 0:
             return
         try:
             transport = self._pc.getTransceivers()[0].sender.transport
             orig = transport._send_rtp
             pacer = _Pacer(bps)
-            audio_ssrc = self._audio_ssrc()
 
             async def _paced(data):
-                if audio_ssrc is not None and len(data) >= 12:
-                    # RTP 固定头:byte 8..11 是 SSRC
-                    if int.from_bytes(data[8:12], "big") == audio_ssrc:
-                        await orig(data)
-                        return
                 await pacer.wait(len(data))
                 await orig(data)
 
             transport._send_rtp = _paced
             self._pacer = pacer
             self._pacer_bps = bps
-            print(f"  RTP pacer: {bps / 1e6:.1f} Mbps"
-                  + (" (audio bypass)" if audio_ssrc is not None else ""))
+            print(f"  RTP pacer: {bps / 1e6:.1f} Mbps")
         except Exception as e:
             print(f"  RTP pacer install failed: {e!r}")
 
@@ -352,11 +307,6 @@ class RTPVideoTransport:
         self._closed = True
         try:
             self._track.stop()
-        except Exception:
-            pass
-        try:
-            if self.audio_track is not None:
-                self.audio_track.stop()      # 同时关掉 WASAPI 采集线程
         except Exception:
             pass
         try:

@@ -41,25 +41,17 @@ body{display:flex;flex-direction:column;height:100dvh;padding:8px;gap:6px;paddin
    touchend 里的 preventDefault 会让浏览器不清 :active,按钮会永久变黑(实测)。 */
 .k.pressed{background:var(--text);color:var(--bg);transform:scale(.97);}
 .k.sh-on{background:var(--green);color:var(--white);}
-.input-row{display:grid;grid-template-columns:1fr auto auto;gap:6px;}
+.input-row{display:grid;grid-template-columns:1fr auto;gap:6px;}
 textarea{padding:6px 10px;background:var(--surface);border:1px solid var(--border);color:var(--text);
   font-family:inherit;font-size:13px;outline:none;resize:none;line-height:1.3;-webkit-appearance:none;}
 textarea:focus{border-color:var(--blue);}
-.send,.rec{width:56px;border:1px solid;font-family:inherit;font-size:10px;font-weight:600;cursor:pointer;}
+.send{width:56px;border:1px solid;font-family:inherit;font-size:10px;font-weight:600;cursor:pointer;}
 .send{border-color:var(--blue);color:var(--blue);background:var(--surface);}
 .send:active{background:var(--blue);color:var(--bg);}
-.rec{border-color:var(--accent);background:var(--surface);color:var(--dim);font-size:8px;font-weight:700;}
-.rec.pressed{background:var(--accent);color:var(--white);}
-.rec-mini{display:none;width:26px;height:26px;border:1px solid var(--accent);background:var(--surface);color:var(--accent);
-  font-family:inherit;font-size:12px;font-weight:700;cursor:pointer;line-height:1;}
-body.full .rec-mini{display:block;}
-.bar.recording .rec-mini{background:var(--accent);color:var(--white);}
 .bk-mini{display:none;width:26px;height:26px;border:none;background:transparent;color:var(--dim);
   font-family:inherit;font-size:14px;cursor:pointer;line-height:1;}
 body.full .bk-mini{display:block;}
 .bk-mini.pressed{background:var(--text);color:var(--bg);}
-.input-row.recording{position:relative;}.input-row.recording .send{display:none;}.input-row.recording .rec{position:absolute;left:0;right:0;top:0;bottom:0;width:100%;font-size:14px;z-index:2;background:var(--accent);color:var(--white);animation:rc-pulse 1.2s ease-in-out infinite;}
-@keyframes rc-pulse{0%,100%{box-shadow:0 0 0 0 rgba(255,80,80,0.4);}50%{box-shadow:0 0 0 8px rgba(255,80,80,0);}}
 .keys{overflow-x:auto;-webkit-overflow-scrolling:touch;white-space:nowrap;display:flex;gap:4px;overscroll-behavior:contain;touch-action:pan-x;}
 body.full .mouse,body.full .input-row,body.full .keys{display:none;}
 /* Full 档位(放大到满屏)时把两个 ESP 切换按钮也藏掉:两行本身已经 display:none,

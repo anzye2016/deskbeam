@@ -1,10 +1,9 @@
-"""DeskBeam — desktop streaming and remote control (Windows / X11 Linux)."""
+"""DeskBeam-UDP — Windows desktop streaming and remote control over RTP/UDP."""
 
 import asyncio
 import base64
 import hashlib
 import hmac
-import io
 import json
 import os
 import queue
@@ -14,19 +13,16 @@ import ssl
 import struct as _struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import traceback
-import wave
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-try:
-    import speech
-except ImportError:
-    speech = None
+
+
+
 
 
 try:
@@ -79,34 +75,15 @@ import websockets
 from websockets.http11 import Response
 from websockets.datastructures import Headers
 
-if sys.platform == "win32":
-    from sendinput import (press, combo, type_text, mouse_event,
-                           mouse_move_to, key_down, key_up,
-                           mouse_click, mouse_right_click, mouse_middle_click,
-                           mouse_double_click)
-else:
-    # X11/XTest implementation, same API (docs/DEV-NOTES.md（Linux 移植）)
-    from sendinput_linux import (press, combo, type_text, mouse_event,
-                                 mouse_move_to, key_down, key_up)
-
-    # 点击要保持时长(见下面 _MOUSE_CMDS 注释);Linux 侧只有一个 mouse_event,
-    # 这里补一层等价实现,保持命令表两个平台一致。
-    def _linux_click(down, up, hold_ms=None):
-        mouse_event(down)
-        time.sleep((50 if hold_ms is None else hold_ms) / 1000.0)
-        mouse_event(up)
-
-    def mouse_click(hold_ms=None):        _linux_click(0x0002, 0x0004, hold_ms)
-    def mouse_right_click(hold_ms=None):  _linux_click(0x0008, 0x0010, hold_ms)
-    def mouse_middle_click(hold_ms=None): _linux_click(0x0020, 0x0040, hold_ms)
-    def mouse_double_click(hold_ms=None, gap_ms=None):
-        _linux_click(0x0002, 0x0004, hold_ms)
-        time.sleep((40 if gap_ms is None else gap_ms) / 1000.0)
-        _linux_click(0x0002, 0x0004, hold_ms)
+from sendinput import (press, combo, type_text, mouse_event,
+                       mouse_move_to, key_down, key_up,
+                       mouse_click, mouse_right_click, mouse_middle_click,
+                       mouse_double_click)
 
 from platform_api import (get_cursor_pos, set_cursor_pos, screen_size,
-                          set_process_priority, is_secure_desktop, is_wayland,
+                          set_process_priority, is_secure_desktop,
                           read_clipboard_text)
+
 
 # ── Config ──
 if getattr(sys, "frozen", False):
@@ -136,16 +113,6 @@ DEFAULT_CONFIG = {
     "bufsize_lan": "80M",
     "streaming": True,
     "ffmpeg_url": "",
-    # 本地 ASR:优先走 HTTP API(与平台无关:WSL / Windows 本机 / 局域网 / Docker 都行)
-    "asr_local_enabled": True,     # 本地 ASR 开关(设置卡片里可运行期切换,写回这里)
-    "asr_local_url": "",
-    "asr_local_format": "json",
-    "asr_cooldown": 10,
-    "asr_api_url": "",
-    "asr_api_key": "",
-    "asr_api_model": "mimo-v2.5-asr",
-    "asr_api_auth": "",
-    "asr_api_response_path": "choices.0.message.content",
 }
 
 _cfg = {}
@@ -196,12 +163,6 @@ SSL_CERT = SCRIPT_DIR / _cfg["ssl_cert"]
 SSL_KEY = SCRIPT_DIR / _cfg["ssl_key"]
 PID_FILE = SCRIPT_DIR / "server.pid"
 LOG_FILE = SCRIPT_DIR / "server.log"
-TEMP_DIR = Path(tempfile.gettempdir()) / "deskbeam"
-try:
-    TEMP_DIR.mkdir(exist_ok=True)
-except Exception:
-    TEMP_DIR = SCRIPT_DIR / "temp"
-    TEMP_DIR.mkdir(exist_ok=True)
 AUTH_TOKEN = _cfg.get("token", "").strip()
 COOKIE_NAME = "deskbeam_session"
 TOTP_SECRET = _cfg.get("totp_secret", "").strip()
@@ -686,12 +647,6 @@ def _avc1_codec(width, height, fps, enc=""):
 
 _GPU_READY = _HAS_FFMPEG and GPUStreamer is not None
 _STREAMING = _cfg.get("streaming", True) and _GPU_READY
-_GPU_START_RETRIES = 2
-_GPU_START_RETRY_DELAY = 1.5
-# In-place respawns after a running streamer dies (DXGI access loss). Well
-# under this count covers lock screen / UAC / driver state churn; hitting it
-# hands the connection back to the client's frame-stall watchdog.
-_GPU_DEATH_RETRIES = 10
 
 if _native_screen_size:
     _NATIVE_W, _NATIVE_H = _native_screen_size()
@@ -714,39 +669,6 @@ async def http_handler(connection, request):
     if _lan_peer_blocked(connection):
         _audit_lan_block(connection.remote_address[0])
         return Response(403, "Forbidden", Headers({}), b"LAN access disabled")
-
-    if path.split("?", 1)[0] == "/asr_local":
-        # 设置卡片里的"本地 ASR"开关:GET 读状态,GET ?on=1|0 改状态。
-        # 状态写回 config.json(重启后保持);关掉后 speech 完全不碰本地,
-        # 但 **asr_local_url 不会被抹掉** —— 重新打开即恢复,不用改配置。
-        if not _check_auth(request):
-            return Response(403, "Forbidden", Headers({}), b"Forbidden")
-        args = {}
-        if "?" in path:
-            for part in path.split("?", 1)[1].split("&"):
-                if "=" in part:
-                    k, v = part.split("=", 1)
-                    args[k] = v
-        words = []
-        if "on" in args:
-            want = args["on"].strip().lower() in ("1", "true", "on", "yes")
-            ip = _real_ip(request.headers, connection.remote_address[0] if connection.remote_address else "")
-            speech.set_local_enabled(want)
-            _cfg["asr_local_enabled"] = want
-            saved = True
-            try:
-                await asyncio.get_running_loop().run_in_executor(executor, _save_config)
-            except Exception:
-                traceback.print_exc()
-                saved = False
-            _audit("ASR LOCAL " + ("on" if want else "off"), ip)
-            words = ["on" if want else "off"] + ([] if saved else ["unsaved"])
-        else:
-            words = ["on" if speech.is_local_enabled() else "off"]
-        return Response(200, "OK", Headers({
-            "Content-Type": "text/plain; charset=utf-8",
-            "Cache-Control": "no-store",
-        }), ":".join(words).encode("utf-8"))
 
     if path.split("?", 1)[0] == "/lan_access":
         # 设置卡片里的运行期开关：GET 读状态，GET ?on=1|0 改状态。改状态会原子
@@ -955,14 +877,6 @@ async def http_handler(connection, request):
 
 
 # ── WebSocket handlers ──
-def _frame_packet(is_idr, seq, data):
-    """Wrap one encoded frame as: 1 byte IDR flag + 4 byte monotonic frame
-    sequence (big-endian) + H.264 data. The client uses the sequence number
-    with its own local clock to measure end-to-end latency accumulation
-    (comparing two machines' clocks directly would drift over time)."""
-    return (b"\x01" if is_idr else b"\x00") + (seq & 0xFFFFFFFF).to_bytes(4, "big") + data
-
-
 # Simple mouse commands from the frontend -> action. Most map to a fixed
 # MOUSEEVENTF_* flag sequence; scroll entries carry the direction in dy.
 _MOUSE_CMDS = {
@@ -1147,8 +1061,7 @@ def _set_nodelay(websocket):
 
 
 async def ws_cmd_handler(websocket):
-    """Command channel: control commands + voice. Separated from video so
-    control messages are never queued behind video frames."""
+    """Command channel: control commands over JSON (separate from video)."""
     _set_nodelay(websocket)
     ip = _real_ip(websocket.request.headers, websocket.remote_address[0] if websocket.remote_address else "")
     _audit("WS CMD CONNECT", ip)
@@ -1160,91 +1073,35 @@ async def ws_cmd_handler(websocket):
         "lockEnter": bool(_cfg.get("esp_lock_enter", False)),
     }
     lan = _is_lan(ip)
-    # 经 SSH 反向隧道访问时 socket peer 是 127.0.0.1 且带 nginx 的 X-Real-IP,
-    # 此时只有 TCP 能穿过隧道,客户端应走 TCP 而非默认的 UDP(RTP)。
-    tunneled = bool(websocket.request.headers.get("X-Real-IP", "").strip()) and \
-        (websocket.remote_address[0] if websocket.remote_address else "").startswith(("127.0.0.1", "::1"))
     await websocket.send(json.dumps({
         "type": "hello",
         "streaming": _STREAMING,
         "iceServers": _cfg.get("ice_servers", []),
         "espConfig": esp_cfg,
         "lan": lan,
-        "tunnel": tunneled,
     }))
-    loop = asyncio.get_running_loop()
-    voice_pcm = None
 
     try:
         async for message in websocket:
-            if isinstance(message, bytes):
-                if len(message) > 44:
-                    if voice_pcm is None:
-                        voice_pcm = io.BytesIO()
-                    voice_pcm.write(message[44:])
+            if not isinstance(message, str):
                 continue
-
-            if isinstance(message, str):
+            try:
+                msg = json.loads(message)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("type") == "get_clipboard":
+                # 手动读取一次电脑剪贴板（纯文本）。
                 try:
-                    msg = json.loads(message)
-                except json.JSONDecodeError:
-                    continue
-
-                if msg.get("type") == "voice_end":
-                    if voice_pcm:
-                        pcm = voice_pcm.getvalue()
-                        voice_pcm = None
-                        if pcm:
-                            # Unique file per recording (concurrent sessions no
-                            # longer clobber each other; exe dir stays read-only
-                            # safe). Removed after successful transcription.
-                            wav_path = None
-                            try:
-                                fd, name = tempfile.mkstemp(suffix=".wav", dir=TEMP_DIR)
-                                wav_path = Path(name)
-                                with os.fdopen(fd, "wb") as fh:
-                                    with wave.open(fh, "wb") as w:
-                                        w.setnchannels(1)
-                                        w.setsampwidth(2)
-                                        w.setframerate(16000)
-                                        w.writeframes(pcm)
-                            except Exception:
-                                wav_path = None
-                            if wav_path is None:
-                                continue
-                            async def _transcribe_full(path):
-                                done = False
-                                try:
-                                    t = await loop.run_in_executor(speech.EXECUTOR, speech.transcribe, path)
-                                    if t:
-                                        await loop.run_in_executor(executor, type_text, t[:2000])
-                                        done = True
-                                    else:
-                                        print(f"  ASR failed, audio saved: {path}")
-                                finally:
-                                    if done:
-                                        try:
-                                            path.unlink(missing_ok=True)
-                                        except Exception as _e:
-                                            _swallow('L1228', _e)
-                            _task = asyncio.create_task(_transcribe_full(wav_path))
-                            _BACKGROUND_TASKS.add(_task)
-                            _task.add_done_callback(_BACKGROUND_TASKS.discard)
-                    continue
-                if msg.get("type") == "get_clipboard":
-                    # 手动按按钮才会走到这里:只读一次,不轮询。只回纯文本,
-                    # 复制的是文件/图片等一律回空(客户端什么都不做)。
-                    try:
-                        text, why = await asyncio.to_thread(read_clipboard_text)
-                    except Exception as e:
-                        text, why = "", f"读取失败: {e}"
-                    await websocket.send(json.dumps({
-                        "type": "clipboard", "text": text, "why": why}))
-                    continue
-                if msg.get("type") == "ping":
-                    await websocket.send(json.dumps({"type": "pong", "t": msg.get("t")}))
-                    continue
-                await asyncio.to_thread(_exec_cmd, msg, websocket)
+                    text, why = await asyncio.to_thread(read_clipboard_text)
+                except Exception as e:
+                    text, why = "", f"读取失败: {e}"
+                await websocket.send(json.dumps({
+                    "type": "clipboard", "text": text, "why": why}))
+                continue
+            if msg.get("type") == "ping":
+                await websocket.send(json.dumps({"type": "pong", "t": msg.get("t")}))
+                continue
+            await asyncio.to_thread(_exec_cmd, msg, websocket)
     except websockets.exceptions.ConnectionClosed:
         pass
     finally:
@@ -1256,52 +1113,6 @@ async def ws_cmd_handler(websocket):
         if _gyro_owner is websocket:
             _GYRO_ON = False
             _gyro_owner = None
-
-
-class _FrameDropper:
-    """Reduces send bandwidth by dropping frames - never restarts the encoder.
-
-    A frame is only dropped when nothing sent later depends on it:
-      * gop == 1 -> every frame is an IDR (independent) -> drop by ratio.
-      * gop  > 1 -> send the first N frames of each GOP and drop the tail;
-                    the next GOP opens with a fresh IDR, so the decode chain
-                    never breaks and no artifacts appear.
-
-    Staleness guard: dropping the tail means the picture freezes on the last
-    sent frame until the next IDR.  A long GOP would make that freeze far
-    worse than the bandwidth it saves, so the dropper keeps enough frames to
-    bound the freeze to _STALE_BUDGET seconds.
-    """
-
-    _KEEP = (1.0, 0.65, 0.35)
-    _STALE_BUDGET = 0.5
-
-    def __init__(self, gop, fps):
-        self.gop = max(1, int(gop))
-        self.fps = max(1, int(fps))
-        self.pos = 0          # frames since the last IDR (0 = that IDR)
-        self.cnt = 0
-        self.seen_idr = False
-
-    def keep(self, is_idr, tier):
-        self.cnt += 1
-        if is_idr:
-            self.pos = 0
-            self.seen_idr = True
-        else:
-            self.pos += 1
-        if tier <= 0 or not self.seen_idr:
-            return True
-        if self.gop <= 1:
-            # Every frame stands alone: drop a fixed fraction of them.
-            if tier == 1:
-                return self.cnt % 3 != 2
-            return self.cnt % 3 == 0
-        if is_idr:
-            return True
-        k = int(self.gop * self._KEEP[tier] + 0.5)
-        k = max(k, self.gop - int(self._STALE_BUDGET * self.fps))
-        return self.pos <= max(1, min(self.gop, k))
 
 
 def _scale_rate(s, factor):
@@ -1332,45 +1143,6 @@ def _rate_to_bps(s):
         return int(float(t))
     except (TypeError, ValueError):
         return 0
-
-
-def _audio_cfg():
-    """音频配置(RTP 专属)。audio_enabled 关时返回 None,即完全不建音轨。
-
-    音频只在 RTP/UDP 路径可用:TCP 路径的视频是应用层 H.264 over WebSocket,
-    没有音频通道。WAN/Tailscale/移动端会自动选 UDP,所以常见远程场景有声音;
-    TCP 路径 时没有。"""
-    if not _cfg.get("audio_enabled", False):
-        return None
-    try:
-        br = int(_cfg.get("audio_bitrate", 128000) or 128000)
-    except (TypeError, ValueError):
-        br = 128000
-    try:
-        gain = float(_cfg.get("audio_gain_db", 0) or 0)
-    except (TypeError, ValueError):
-        gain = 0.0
-    return {"bitrate": max(16000, min(510000, br)), "gain_db": gain,
-            "agc": bool(_cfg.get("audio_agc", False)),
-            "target_rms": _cfg.get("audio_agc_target")}
-
-
-def _rtp_audio_device(sess, dev):
-    """采集设备变化时通知客户端(由采集线程调用)。
-
-    必须回到事件循环线程再发 —— websockets 的 send 不是线程安全的。客户端据此
-    更新设置卡片里的"声音来源"那一行。设备切换不再触发服务重启之后,这一步变得
-    必要:否则采集已经换到新设备,界面还写着旧设备名,反而更难排查。
-    """
-    try:
-        loop = getattr(sess, "loop", None)
-        ws = getattr(sess, "ws", None)
-        if loop is None or ws is None or not getattr(sess, "running", False):
-            return
-        asyncio.run_coroutine_threadsafe(
-            ws.send(json.dumps({"type": "audio_device", "device": dev or ""})), loop)
-    except Exception as _e:
-        _swallow('L1365', _e)
 
 
 def _rtp_sync_pacer(sess):
@@ -1406,62 +1178,30 @@ def _rtp_sync_pacer(sess):
 
 
 class _MediaPipeline:
-    """一个会话**当前**媒体管线的唯一 owner。
+    """RTSP/UDP 会话的唯一媒体管线 owner（RTP transport + 可热替换的 GPUStreamer）。"""
 
-    收敛了原来散在 `_VideoSession` 上的四个字段：
-
-        rtp             RTPVideoTransport（音视频轨）
-        rtp_ref         [GPUStreamer]（可热替换）
-        rtp_pending     正在冷启动 RTP（gating 非 RTP sender 让位）
-        tcp_streamer    TCP 路径的 GPUStreamer
-
-    为什么值得单独成类：桌面复制（ddagrab）是**独占**资源，只要有一个 streamer
-    没关，后续采集就会 "Device or resource busy"，然后整链路瘫痪。历史上就是
-    "谁都能建、没人负责关" —— `stop()` 成为**唯一**清理入口后，这个问题从结构上
-    消失（配合 GPUStreamer.alive() 的 5 秒无帧判死）。
-    """
-
-    __slots__ = ("rtp", "rtp_ref", "rtp_pending", "tcp_streamer", "last_restart_at")
+    __slots__ = ("rtp", "rtp_ref", "last_restart_at")
 
     def __init__(self):
         self.rtp = None
         self.rtp_ref = None
-        self.rtp_pending = False
-        self.tcp_streamer = None
         self.last_restart_at = 0.0
 
-    # ── 查询 ──
     def streamer(self):
-        """当前**持有 ffmpeg** 的 streamer（RTP 优先，其次 TCP）。"""
         if self.rtp_ref and self.rtp_ref[0] is not None:
             return self.rtp_ref[0]
-        return self.tcp_streamer
+        return None
 
     def kind(self):
-        if self.rtp_ref and self.rtp_ref[0] is not None:
-            return "rtp"
-        if self.tcp_streamer is not None:
-            return "tcp"
-        return ""
+        return "rtp" if self.streamer() is not None else ""
 
-    def busy(self):
-        """有任意一条管线在建或已在跑。"""
-        return bool(self.rtp or self.rtp_pending or self.streamer() is not None)
-
-    # ── 唯一清理入口 ──
     async def stop(self):
-        """关掉 RTP 传输**和它的 GPUStreamer**，并清空所有引用。
-
-        只关 transport 是不够的：真正持有 ffmpeg（ddagrab/NVENC）的是
-        `rtp_ref[0]`。漏关会留下 25 Mbps 空转、队列 16 满的孤儿，几个之后
-        ddagrab 被占满、新采集全失败（实测）。
-        """
+        """关掉 RTP 传输和它的 GPUStreamer，并清空所有引用。"""
         ref = self.rtp_ref
         if ref and ref[0] is not None:
             st = ref[0]
             ref[0] = None
             try:
-                # 同步 close() 里有 wait(3s)，会阻塞事件循环 → 线程池
                 await asyncio.get_running_loop().run_in_executor(executor, st.close)
             except Exception:
                 traceback.print_exc()
@@ -1546,25 +1286,16 @@ class _VideoSession:
         # 一致，任何一处过期就会级联出"提示卡死 / 采集不重启"。
         self.state = "IDLE"
         self.rtp = None
-        self.rtp_pending = False
         # secure_paused / no_signal 现在都是 self.state 的派生属性（见下）。
         self.rtp_ref = None
-        # 非 RTP 路径当前占用的 GPUStreamer,由 _gpu_sender 维护。set_mode 切
-        # RTP 时先等它让位(见 ws_handler),避免两套 ffmpeg 并抢 NVENC/DXGI。
-        self.tcp_streamer = None
         # RTP: 对端 PLI/FIR 请求关键帧的事件 + 重建编码器的串行锁(码率与关键帧
         # 两条路径都可能重建编码器,必须互斥,否则会并发起两个 ffmpeg)。
         self.rtp_keyframe = None
         self.rtp_lock = asyncio.Lock()
         self.nw = 0
         self.nh = 0
-        self.frame_seq = 0
-        # Bandwidth adaptation: tier 0 = full speed, 1 = congested, 2 = severe.
-        # The sender loops apply the tier as frame dropping (_FrameDropper);
-        # the encoder is never restarted for bandwidth.
+        # RTP 拥塞分档: 0=全速, 1=拥塞, 2=严重。
         self._bitrate_tier = 0
-        # Client asks for a fresh keyframe (decode backlog under long GOP).
-        self._keyframe_request = asyncio.Event()
         self._base_cq = cq
         self._base_maxrate = maxrate
         self._base_bufsize = bufsize
@@ -1604,22 +1335,6 @@ class _VideoSession:
         self.pipeline.rtp_ref = v
 
     @property
-    def rtp_pending(self):
-        return self.pipeline.rtp_pending
-
-    @rtp_pending.setter
-    def rtp_pending(self, v):
-        self.pipeline.rtp_pending = v
-
-    @property
-    def tcp_streamer(self):
-        return self.pipeline.tcp_streamer
-
-    @tcp_streamer.setter
-    def tcp_streamer(self, v):
-        self.pipeline.tcp_streamer = v
-
-    @property
     def _last_restart_at(self):
         return self.pipeline.last_restart_at
 
@@ -1627,17 +1342,9 @@ class _VideoSession:
     def _last_restart_at(self, v):
         self.pipeline.last_restart_at = v
 
-    def effective_params(self):
-        """Encoder parameters. Bandwidth adaptation happens at the send side
-        by dropping frames (no encoder restart), so the encoder always runs at
-        the configured base quality."""
-        return self._base_cq, self._base_maxrate, self._base_bufsize
-
     def rtp_params(self):
-        """Encoder parameters for the RTP/UDP path. The RTP track ships every
-        access unit intact (no frame dropping — a dropped P-frame breaks the
-        decode chain), so congestion is handled by rebuilding the encoder at a
-        lower rate/cq instead."""
+        """Encoder parameters for the RTP/UDP path. Congestion is handled by
+        rebuilding the encoder at a lower rate/cq instead of dropping frames."""
         t = self._bitrate_tier
         if t <= 0:
             return self._base_cq, self._base_maxrate, self._base_bufsize
@@ -1646,28 +1353,13 @@ class _VideoSession:
                 _scale_rate(self._base_maxrate, f),
                 _scale_rate(self._base_bufsize, f))
 
-    async def send_config(self, width, height, raw_w, raw_h, fps, enc=""):
-        await self.ws.send(json.dumps({
-            "type": "screen_config",
-            "codec": _avc1_codec(width, height, fps, enc),
-            "width": width,
-            "height": height,
-            "raw_width": raw_w,
-            "raw_height": raw_h,
-            "fps": fps,
-            "enc": enc,
-            "audio": False,          # 音频目前只在 RTP 路径提供
-        }))
-
-
-
 
 async def _rtp_start_streamer(sess):
     """Create a GPUStreamer sized for the RTP/UDP path. Returns it, or None
     when capture is unavailable."""
     nw, nh = (_native_screen_size() if _native_screen_size else (1920, 1080))
     sess.nw, sess.nh = nw, nh
-    # Same resolution policy as the TCP GPU path: 0 = native desktop.
+    # 0 = native desktop.
     if sess.lan:
         ew = _get_int("lan_width", 0) or nw
         eh = _get_int("lan_height", 0) or nh
@@ -1739,9 +1431,7 @@ async def _start_rtp(sess):
     try:
         transport = RTPVideoTransport(_rtp_send, ref, streamer.fps, sess.ice_servers,
                                       on_keyframe=sess.rtp_keyframe.set,
-                                      pacer_bps=pacer_bps,
-                                      audio=_audio_cfg(),
-                                      on_audio_device=lambda dev: _rtp_audio_device(sess, dev))
+                                      pacer_bps=pacer_bps)
         offer = await transport.create_offer()
     except Exception:
         # 协商都起不来就没必要留着占 DXGI/NVENC 的采集进程。
@@ -1764,9 +1454,6 @@ async def _start_rtp(sess):
         "raw_height": sess.nh,
         "enc": streamer._encoder,
         "fps": streamer.fps,
-        "audio": transport.audio_track is not None,
-        "audio_device": (getattr(transport.audio_track, "device", "")
-                         if transport.audio_track is not None else ""),
     }))
     await sess.ws.send(json.dumps({
         "type": "rtp_offer",
@@ -2021,12 +1708,9 @@ async def _rtp_wait_capture(sess, websocket):
             _gpu_dbg("secure_paused stuck? forcing one restart attempt")
         transport = None
         try:
-            sess.rtp_pending = True
             transport = await _start_rtp(sess)
         except Exception as e:
             _gpu_dbg(f"rtp wait-capture: start failed {e!r}")
-        finally:
-            sess.rtp_pending = False
         if transport is not None:
             _gpu_dbg("rtp wait-capture: capture available -> screen_resumed")
             _goto(sess, "STREAMING" if sess.streaming else "IDLE",
@@ -2182,181 +1866,6 @@ async def _rtp_bitrate_loop(sess, transport):
 
 
 
-async def _gpu_sender(sess):
-    """Pure-GPU pipeline: ffmpeg ddagrab (DXGI) -> NVENC. The CPU only
-    reads the encoded H.264 access units from ffmpeg's stdout."""
-    streamer = None
-    config_sent = False
-    closing = threading.Event()
-    deaths = 0
-    death_ts = 0.0
-
-    def start_streamer():
-        nonlocal streamer, config_sent
-        if streamer is not None:
-            return True
-        # Re-read the native desktop size on every (re)start: a resolution
-        # change applies on the next reconnect without a server restart.
-        # (The startup-cached _NATIVE_W/H would stay stale after the user
-        # changes the desktop resolution — see the canvas mismatch bug.)
-        nw, nh = (_native_screen_size() if _native_screen_size else (1920, 1080))
-        sess.nw, sess.nh = nw, nh
-        # Resolution: blank/0 in config = native desktop. Set lan_width/lan_height
-        # (LAN) or wan_width/wan_height (WAN) to downscale the output; the desktop
-        # is still captured at native and scaled by the encoder filter, so the
-        # whole picture is shown, just at a lower resolution.
-        if sess.lan:
-            ew = _get_int("lan_width", 0) or nw
-            eh = _get_int("lan_height", 0) or nh
-        else:
-            ew = _get_int("wan_width", 0) or nw
-            eh = _get_int("wan_height", 0) or nh
-        ew, eh = min(ew, nw), min(eh, nh)
-        cap = (nw, nh) if (ew != nw or eh != nh) else None
-        cq, maxrate, bufsize = sess.effective_params()
-        s = GPUStreamer(ew, eh, fps=sess.fps, gop=sess.gop, cq=cq,
-                        preset=sess.preset, maxrate=maxrate, bufsize=bufsize,
-                        capture_w=cap[0] if cap else ew,
-                        capture_h=cap[1] if cap else eh)
-        # Register before first_frame: this runs on the executor thread,
-        # and a disconnect while it is starting would cancel the coroutine
-        # with streamer still None — leaking the ffmpeg process (which
-        # keeps holding DXGI). Registering early lets the finally close it.
-        streamer = s
-        sess.tcp_streamer = s
-        ok = False
-        try:
-            ok = s.first_frame(timeout=2.0)
-        finally:
-            if closing.is_set():
-                s.close()
-        if ok:
-            config_sent = False
-            return True
-        s.close()
-        streamer = None
-        sess.tcp_streamer = None
-        return False
-
-    dropper = _FrameDropper(sess.gop, sess.fps)
-    # Secure-desktop (UAC consent / lock screen) notice: DXGI duplication loses
-    # access while the input desktop is Winlogon, so ffmpeg dies and the viewer
-    # is left staring at a frozen last frame with nothing to explain it. The
-    # probe runs as its own task because a poll inside the loop below gets
-    # starved exactly when it matters — one iteration can spend seconds in the
-    # start-retry block (each attempt sleeps 1.5s) and then end the connection.
-    # Measured 22:37:53-58: the desktop flipped in that window, the loop never
-    # polled again, and the client's watchdog had to reconnect instead.
-    secure_last = False
-
-
-    # 看门狗已提升为会话级任务（ws_handler 里创建）
-    try:
-        while sess.running:
-            if sess.streaming and _STREAMING and not sess.rtp and not sess.rtp_pending:
-                if sess._keyframe_request.is_set():
-                    sess._keyframe_request.clear()
-                    if streamer:
-                        _gpu_dbg("keyframe request: restarting encoder")
-                        streamer.close()
-                        streamer = None
-                    continue
-                if streamer is None:
-                    # DXGI access can be transiently lost (lock screen, UAC,
-                    # session switch); retry a few times before giving up
-                    # and falling back to the legacy (green-crosshair) path.
-                    if secure_last:
-                        # Spawning ffmpeg is pointless while the secure desktop
-                        # owns the screen: ddagrab is denied every time and each
-                        # attempt only spams the log. The watcher above clears
-                        # secure_last as soon as the desktop is back.
-                        await asyncio.sleep(0.5)
-                        continue
-                    ok = False
-                    for attempt in range(_GPU_START_RETRIES):
-                        try:
-                            ok = await sess.loop.run_in_executor(executor, start_streamer)
-                        except Exception as e:
-                            # While the secure desktop owns the screen, ddagrab
-                            # reports "access denied" and every encoder probe
-                            # fails, which raises instead of returning False.
-                            # Treat it as a failed attempt: letting it escape
-                            # killed the sender loop outright, so the viewer
-                            # neither got the pause notice nor an in-place retry.
-                            _gpu_dbg(f"start_streamer raised: {e!r}")
-                            ok = False
-                        _gpu_dbg(f"start_streamer attempt {attempt + 1} -> {ok}")
-                        if ok:
-                            break
-                        await asyncio.sleep(_GPU_START_RETRY_DELAY)
-                    if not ok:
-                        if secure_last:
-                            # Capture is impossible until the secure desktop
-                            # goes away; stay on this connection and retry
-                            # instead of ending the stream and making the
-                            # client's watchdog reconnect in a loop.
-                            continue
-                        await _pause_stream(sess, "failed to start")
-                        return
-                    continue
-                _h = session_health(sess)
-                if not _h["alive"]:
-                    _gpu_dbg(f"streamer dead (reason={_h['reason']}, rc={streamer._proc.returncode})")
-                    streamer.close()
-                    streamer = None
-                    sess.tcp_streamer = None
-                    # Access loss is usually momentary (UAC, lock screen,
-                    # display state churn): respawn in-place via the
-                    # streamer-is-None retry path below instead of dropping
-                    # the connection and waiting seconds for the client's
-                    # frame-stall watchdog to reconnect.
-                    deaths += 1
-                    death_ts = time.monotonic()
-                    if deaths >= _GPU_DEATH_RETRIES:
-                        await _pause_stream(sess, "died")
-                        return
-                    continue
-                # block until the next encoded frame arrives (the ffmpeg
-                # cadence paces delivery; no artificial timing that could
-                # burst or stall on the event loop)
-                item = await sess.loop.run_in_executor(
-                    executor, lambda: streamer.read(0.5))
-                if item is None:
-                    await asyncio.sleep(0.005)
-                    continue
-                is_idr, data = item
-                if not config_sent:
-                    config_sent = True
-                    await sess.send_config(streamer.width, streamer.height,
-                                           sess.nw, sess.nh, streamer.fps,
-                                           streamer._encoder)
-                if dropper.keep(is_idr, sess._bitrate_tier):
-                    await sess.ws.send(_frame_packet(is_idr, sess.frame_seq, data))
-                    sess.frame_seq += 1
-                # frames flowing again: forgive past deaths once the stream
-                # has stayed up a minute after the last one
-                if deaths and time.monotonic() - death_ts > 60:
-                    deaths = 0
-            else:
-                if streamer:
-                    streamer.close()
-                    streamer = None
-                    sess.tcp_streamer = None
-                secure_last = False
-                await asyncio.sleep(0.5)
-    except websockets.exceptions.ConnectionClosed:
-        return
-    except Exception as e:
-        traceback.print_exc()
-        _gpu_dbg(f"gpu sender exception: {e!r}")
-    finally:
-        closing.set()
-        if streamer:
-            streamer.close()
-            streamer = None
-            sess.tcp_streamer = None
-
-
 # ── 会话级安全桌面探针 ────────────────────────────────────────────────
 # **必须挂在 ws_handler 上，不能嵌在 _gpu_sender 里**：UAC 会把采集弄死 →
 # _pause_stream → sender 退出 → finally 取消这个任务 → UAC 结束后没人发
@@ -2427,20 +1936,8 @@ async def _secure_watch(sess):
                 _swallow("secure_notify_send", e)
         await asyncio.sleep(0.5)
 
-async def _pause_stream(sess, reason):
-    """GPU 采集拿不到画面时**只是暂停推流**，等客户端看门狗重连重试。
-
-    这里从来不会切到别的采集路径（dxcam 软编在某些 GPU 配置上是 native 崩溃源，
-    而且同样抓不到安全桌面）。原来的名字 `_fallback_to_legacy` 有误导性，已改。
-    """
-    _gpu_dbg(f"pause stream ({reason})")
-    print(f"  GPU streamer {reason} — pausing stream; client will reconnect")
-    await asyncio.sleep(1)
-
-
-
 async def ws_handler(websocket):
-    """Video channel: H.264 frames (RTP/UDP or TCP)."""
+    """Video/signaling channel. Video is carried exclusively by RTP/UDP."""
     _set_nodelay(websocket)
     ip = _real_ip(websocket.request.headers, websocket.remote_address[0] if websocket.remote_address else "")
     _audit("WS CONNECT", ip)
@@ -2459,26 +1956,13 @@ async def ws_handler(websocket):
     sess.sid = sid
     telemetry.emit(sid, "ws_connect", ip=ip, lan=bool(lan))
     _push_state(sess, sess.state, "connect")
-    # 安全桌面探针与会话同生命周期（不随 _gpu_sender 退出而消失）
     watch_task = asyncio.create_task(_secure_watch(sess))
 
-    # _ffmpeg_ready() re-checks the file so a just-downloaded ffmpeg is
-    # picked up. Every connection re-evaluates the GPU path: when ffmpeg is
-    # present we always try it (a transient UAC/lock loss falls back to
-    # pausing, never to the crash-prone dxcam pipeline); when ffmpeg is
-    # absent the pure-soft legacy pipeline runs from the start.
-    async def screen_sender():
-        # 只有 GPU 一条路。ffmpeg 缺失时**明确失败**，不再静默降级到
-        # dxcam 软编（那条路自己都标着 native-crash-prone，且需要额外依赖）。
-        if not (_ffmpeg_ready() and GPUStreamer is not None):
-            print("  ERROR: ffmpeg/GPU pipeline unavailable — "
-                  "期望 ffmpeg/ffmpeg.exe 存在且 GPUStreamer 可导入；不推流")
-            _gpu_dbg("sender: GPU path UNAVAILABLE (no fallback)")
-            return
-        _gpu_dbg("sender: GPU path selected")
-        await _gpu_sender(sess)
-
-    sender_task = asyncio.create_task(screen_sender())
+    def _spawn(coro):
+        t = asyncio.create_task(coro)
+        _BACKGROUND_TASKS.add(t)
+        t.add_done_callback(_BACKGROUND_TASKS.discard)
+        return t
 
     try:
         async for message in websocket:
@@ -2494,52 +1978,29 @@ async def ws_handler(websocket):
             if cmd == "set_mode":
                 if not msg.get("screen", False):
                     await _close_rtp(sess)
-                    sess.rtp_pending = False
-                else:
-                    fmt = msg.get("format")
-                    # 传输方式切换时必须释放另一条路径的资源,否则旧的 RTP
-                    # GPUStreamer 仍占着 DXGI/NVENC,与 TCP 新采集冲突。
-                    if sess.rtp and fmt != "rtp":
-                        await _close_rtp(sess)
+                    _goto(sess, "IDLE", "set_mode")
+                    continue
                 _was_streaming = sess.streaming
-                _goto(sess, "STREAMING" if msg.get("screen", False) else "IDLE",
-                      "set_mode")
-                if sess.streaming and not _was_streaming:
+                _goto(sess, "STREAMING", "set_mode")
+                if not _was_streaming:
                     _wake_display()      # 刚开始推流：把可能已休眠的显示器戳醒
-                sess.rtp_pending = sess.streaming and msg.get("format") == "rtp" and RTPVideoTransport is not None
-                if sess.streaming and RTPVideoTransport and msg.get("format") == "rtp":
-                    await _close_rtp(sess)
-                    # 先等非 RTP sender 让出采集再冷启动:rtp_pending 门控是轮询的
-                    # (最多 ~0.5s 后 sender 会自己关 ffmpeg),不等的话两套 ffmpeg
-                    # 并抢 NVENC/DXGI,拖慢 first_frame、更容易超客户端协商超时。
-                    _t0 = time.monotonic()
-                    while sess.tcp_streamer is not None and time.monotonic() - _t0 < 2.0:
-                        await asyncio.sleep(0.05)
-                    try:
-                        transport = await _start_rtp(sess)
-                    except Exception:
-                        traceback.print_exc()
-                        transport = None
-                    sess.rtp_pending = False
-                    if transport is None:
-                        await websocket.send(json.dumps({"type": "rtp_failed", "reason": "no streamer"}))
-                        # 采集建不起来(常见于**息屏状态**下连上来)。没有任何人重试的话,
-                        # 用户唤醒屏幕后必须刷新页面才会出画面 —— 后台重试,成功后补发
-                        # screen_resumed,让客户端重建媒体。
-                        _wtask = asyncio.create_task(_rtp_wait_capture(sess, websocket))
-                        _BACKGROUND_TASKS.add(_wtask)
-                        _wtask.add_done_callback(_BACKGROUND_TASKS.discard)
-                    else:
-                        _task = asyncio.create_task(_rtp_bitrate_loop(sess, transport))
-                        _BACKGROUND_TASKS.add(_task)
-                        _task.add_done_callback(_BACKGROUND_TASKS.discard)
-                        _ktask = asyncio.create_task(_rtp_keyframe_loop(sess, transport))
-                        _BACKGROUND_TASKS.add(_ktask)
-                        _ktask.add_done_callback(_BACKGROUND_TASKS.discard)
-                        # 采集看门狗:安全桌面回来后主动重启采集(见 _rtp_capture_loop)
-                        _ctask = asyncio.create_task(_rtp_capture_loop(sess))
-                        _BACKGROUND_TASKS.add(_ctask)
-                        _ctask.add_done_callback(_BACKGROUND_TASKS.discard)
+                if RTPVideoTransport is None:
+                    await websocket.send(json.dumps({"type": "rtp_failed", "reason": "rtp unavailable"}))
+                    continue
+                await _close_rtp(sess)
+                try:
+                    transport = await _start_rtp(sess)
+                except Exception:
+                    traceback.print_exc()
+                    transport = None
+                if transport is None:
+                    await websocket.send(json.dumps({"type": "rtp_failed", "reason": "no streamer"}))
+                    # 采集建不起来(常见于息屏下连上来):后台重试,成功后补发 screen_resumed。
+                    _spawn(_rtp_wait_capture(sess, websocket))
+                else:
+                    _spawn(_rtp_bitrate_loop(sess, transport))
+                    _spawn(_rtp_keyframe_loop(sess, transport))
+                    _spawn(_rtp_capture_loop(sess))
             elif cmd == "rtp_answer":
                 if sess.rtp:
                     await sess.rtp.handle_answer(msg["sdp"], msg.get("sdp_type", "answer"))
@@ -2548,47 +2009,27 @@ async def ws_handler(websocket):
                 if sess.rtp:
                     await sess.rtp.add_ice(msg["candidate"])
             elif cmd == "client_log":
-                # 前端上报的低频诊断事件(见 app.js 的 _clog)。写进 gpu_stream_debug
-                # 与采集/编码日志同文件同时间戳 —— 偶发故障时这是唯一能分清
-                # "服务端没发 offer" / "客户端没答" / "ICE 卡住" 的办法。
                 try:
                     _gpu_dbg(f"client[{ip}]: {msg.get('ev', '')} {msg.get('d', '')}")
                 except Exception as _e:
                     _swallow('L2486', _e)
             elif cmd == "telemetry":
-                # 客户端每 5s 的完整状态快照（带 seq）。结构化落盘后，
-                # 偶发故障可以两端时间线直接对齐，不用再靠猜。
                 try:
                     telemetry.emit_client(sid, msg)
                 except Exception as _e:
                     _swallow('L2493', _e)
-            elif cmd == "bitrate_adapt":
-                tier = max(0, min(2, int(msg.get("tier", 0))))
-                if tier != sess._bitrate_tier:
-                    print(f"  bitrate adapt: tier {sess._bitrate_tier} -> {tier}")
-                    sess._bitrate_tier = tier
-            elif cmd == "request_keyframe":
-                if sess.streaming:
-                    sess._keyframe_request.set()
     except websockets.exceptions.ConnectionClosed:
         pass
     finally:
         _audit("WS DISCONNECT", ip)
-        # 先把按住的键鼠放掉(刷新/断网时 key_up/mouse_up 永远不会到达)
         try:
             await asyncio.to_thread(_release_held)
         except Exception as _e:
             print(f"  release held error: {_e}")
         _goto(sess, "CLOSED", "disconnect")
         watch_task.cancel()
-        sender_task.cancel()
-        # 不再持有电源请求，断开时无需释放
         if sess.rtp or getattr(sess, "rtp_ref", None):
             asyncio.ensure_future(_close_rtp(sess))
-        try:
-            await sender_task
-        except asyncio.CancelledError:
-            pass
         print(f"WS disconnected: {websocket.remote_address}")
 
 
@@ -2690,16 +2131,6 @@ async def main():
     _sweep_stray_ffmpeg()
     global _CERT_FINGERPRINT
     set_process_priority()
-
-    if speech is not None:
-        speech.init(_cfg)
-
-    if is_wayland():
-        print("WARNING: Wayland session detected — DeskBeam's Linux capture is X11-only")
-        print("  (x11grab / xrandr / XTest). XWayland only exposes X11 clients, so a")
-        print("  stream would be black or partial instead of failing loudly.")
-        print("  Fix: log in to an 'Ubuntu on Xorg' session, or set WaylandEnable=false")
-        print("  in /etc/gdm3/custom.conf and reboot. Remote-only mode still works.")
 
     # RTP 单包上限(config rtp_mtu,默认 1100;0=保持 aiortc 的 1300)。
     # 目的:避免在 Tailscale/WireGuard(内层 MTU 1220)上每个视频包被 IP 分片。

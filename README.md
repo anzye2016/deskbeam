@@ -1,5 +1,9 @@
 # DeskBeam
 
+> **Backup-Lite（slim-backup）** — 备用机精简版：仅支持 **Windows 被控端 + UDP/RTP 视频**。
+> 已移除：音频回传、语音输入/ASR、Linux 支持、TCP/WebCodecs/WebRTC 回退。
+> 下文仍保留部分旧功能说明作为历史参考；所有界面与当前行为以此为准。
+
 基于浏览器的桌面串流与远程遥控（Windows / Ubuntu X11） —— 手机、平板、任意浏览器，随时随地控制你的电脑。
 
 **不用装客户端**：浏览器打开网页就能用。

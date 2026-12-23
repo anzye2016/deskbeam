@@ -1,18 +1,12 @@
-"""Screen capture + H.264 encoding via a bundled/system ffmpeg.
+"""Windows screen capture + H.264 encoding via a bundled/system ffmpeg.
 
-Windows pipeline: ddagrab (DXGI Desktop Duplication, D3D11) -> h264_nvenc.
-Everything stays on the GPU; the CPU only reads the encoded H.264 bitstream
-from ffmpeg's stdout. This is the same architecture as Sunshine.
-
-Linux pipeline: x11grab -> h264_vaapi (per renderD device probe) -> libx264.
-X11 grabs emit frames at a steady cadence even on a static desktop, so the
-Win32 nudge window is not needed.
+ddagrab (DXGI Desktop Duplication, D3D11) -> NVENC/QSV/AMF or libx264.
+The CPU only reads the encoded H.264 bitstream from ffmpeg's stdout.
 
 Requires an ffmpeg binary with the matching filters/encoders.
 """
 
 import ctypes
-import glob
 import os
 import queue
 import re
@@ -24,9 +18,7 @@ import threading
 import time
 import urllib.request
 
-_IS_WIN = sys.platform == "win32"
-if _IS_WIN:
-    import ctypes.wintypes
+import ctypes.wintypes
 
 # 编码器启动失败的错误关键字（ffmpeg stderr）。探测阶段抓到即判失败，
 # 不依赖进程退出——有些失败（挂起不产帧）进程不退，但 stderr 会报错。
@@ -39,31 +31,11 @@ _ENC_ERROR_RE = re.compile(
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Wayland guard (Linux): the capture path here is x11grab + xrandr, and input
-# injection is XTest - all X11-only. Under a Wayland session XWayland still
-# sets DISPLAY so x11grab starts and "works", but it can only see X11 clients,
-# which shows up as a black or half-empty picture with no error. Detect it and
-# refuse with the reason instead of streaming something misleading.
-try:
-    from platform_api import is_wayland, session_type
-except Exception:  # platform_api unavailable: never block capture on this
-    def is_wayland():
-        return False
 
-    def session_type():
-        return "unknown"
-
-_WAYLAND_MSG = (
-    "Wayland session detected (XDG_SESSION_TYPE=wayland): DeskBeam's Linux "
-    "capture is X11-only (x11grab/xrandr/XTest). XWayland would only expose "
-    "X11 clients, so the stream would be black or partial. Log in to an "
-    "'Ubuntu on Xorg' session, or set WaylandEnable=false in "
-    "/etc/gdm3/custom.conf and reboot. Remote-only mode still works."
-)
 
 
 def _find_ffmpeg():
-    exe = "ffmpeg.exe" if _IS_WIN else "ffmpeg"
+    exe = "ffmpeg.exe"
     cands = []
     if getattr(sys, "frozen", False):
         # PyInstaller onefile: ffmpeg may be bundled inside _MEIPASS, or kept
@@ -74,10 +46,6 @@ def _find_ffmpeg():
         ]
     else:
         cands.append(os.path.join(_SCRIPT_DIR, "ffmpeg", exe))
-    if not _IS_WIN:
-        found = shutil.which("ffmpeg")
-        if found:
-            cands.append(found)
     # 用正常的 global 赋值,不要 globals()[...]:后者静态分析(和读代码的人)都
     # 看不到这个定义,pyflakes 会把下面两处引用报成 undefined name。
     global _FFMPEG_CANDIDATES
@@ -144,8 +112,6 @@ def ensure_ffmpeg(url=None, timeout=900):
                 with z.open(_member) as src, open(tmp2, "wb") as dst:
                     shutil.copyfileobj(src, dst)
             os.replace(tmp2, tmp)
-        if not _IS_WIN:
-            os.chmod(tmp, 0o755)
         if _verify_ffmpeg(tmp):
             os.replace(tmp, target)
             _dbg("ffmpeg downloaded and verified OK")
@@ -171,51 +137,8 @@ def _verify_ffmpeg(path):
         return False
 
 
-def _xrandr_primary():
-    """(w, h, refresh) of the primary output via xrandr; (0, 0, 0) when
-    unavailable. Refresh falls back to 0 when the driver's mode table only
-    marks the current mode without printing its rate — snap_fps treats 0 as
-    'no snapping'."""
-    try:
-        r = subprocess.run(["xrandr", "--query"], capture_output=True, timeout=5)
-        lines = r.stdout.decode("utf-8", "replace").splitlines()
-    except Exception:
-        return 0, 0, 0.0
-    start = -1
-    geom = None
-    for i, ln in enumerate(lines):
-        m = re.match(r"^(\S+) connected(?: primary)?\s+(\d+)x(\d+)\+\d+\+\d+", ln)
-        if m and ("primary" in ln or start == -1):
-            geom = (int(m.group(2)), int(m.group(3)))
-            if "primary" in ln:
-                start = i
-                break
-            start = i
-    if start != -1:
-        for ln in lines[start + 1:]:
-            if re.match(r"^\S+ (connected|disconnected)", ln):
-                break  # next output block
-            rm = re.search(r"([\d.]+)\s*\*", ln)
-            if rm:
-                try:
-                    return geom[0], geom[1], float(rm.group(1))
-                except ValueError:
-                    break
-    return (geom[0], geom[1], 0.0) if geom else (0, 0, 0.0)
-
-
 def native_screen_size():
     """Return the primary monitor resolution (native capture size)."""
-    if not _IS_WIN:
-        w, h, _ = _xrandr_primary()
-        if w:
-            return w, h
-        try:
-            from Xlib import display as _xd
-            s = _xd.Display().screen()
-            return int(s.width_in_pixels), int(s.height_in_pixels)
-        except Exception:
-            return 1920, 1080
     try:
         user32 = ctypes.windll.user32
         return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
@@ -225,8 +148,6 @@ def native_screen_size():
 
 def refresh_rate():
     """Return the primary display refresh rate in Hz (best effort)."""
-    if not _IS_WIN:
-        return int(_xrandr_primary()[2])
     try:
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
@@ -367,26 +288,18 @@ def _popen_ffmpeg(cmd):
     client sees frame-rate drops; ABOVE_NORMAL fixes that without the
     starvation risk HIGH would pose on a 4-core box."""
     kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
-              "bufsize": 0}
-    if _IS_WIN:
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+              "bufsize": 0, "creationflags": subprocess.CREATE_NO_WINDOW}
     proc = subprocess.Popen(cmd, **kwargs)
-    if _IS_WIN:
-        try:
-            PROCESS_SET_INFORMATION = 0x0200
-            h = ctypes.windll.kernel32.OpenProcess(PROCESS_SET_INFORMATION, False, proc.pid)
-            if h:
-                try:
-                    ctypes.windll.kernel32.SetPriorityClass(h, 0x00008000)  # ABOVE_NORMAL
-                finally:
-                    ctypes.windll.kernel32.CloseHandle(h)
-        except Exception:
-            pass
-    else:
-        try:
-            os.nice(-5)
-        except Exception:
-            pass  # needs CAP_SYS_NICE; not fatal
+    try:
+        PROCESS_SET_INFORMATION = 0x0200
+        h = ctypes.windll.kernel32.OpenProcess(PROCESS_SET_INFORMATION, False, proc.pid)
+        if h:
+            try:
+                ctypes.windll.kernel32.SetPriorityClass(h, 0x00008000)  # ABOVE_NORMAL
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        pass
     try:
         os.set_blocking(proc.stderr.fileno(), False)
     except Exception:
@@ -407,9 +320,6 @@ class GPUStreamer:
     def __init__(self, width, height, fps=30, gop=15, cq=18, preset="p1",
                  maxrate="40M", bufsize="80M", draw_mouse=True,
                  capture_w=None, capture_h=None, slices=1):
-        if not _IS_WIN and is_wayland():
-            _dbg("refusing to capture: " + session_type() + " session")
-            raise RuntimeError(_WAYLAND_MSG)
         # 抗丢包分片数(>1 生效)。1 = 关闭(局域网无丢包时可省这点压缩开销)。
         # 仅 RTP 路径显式传 >1(server.py _rtp_start_streamer 读 config "slices");
         # TCP 不丢包用不上,多 slice 反而压低压缩效率、加大帧,故默认 1。
@@ -420,7 +330,7 @@ class GPUStreamer:
         cap_w = capture_w or width
         cap_h = capture_h or height
         vf = None
-        if _IS_WIN and (cap_w != width or cap_h != height):
+        if cap_w != width or cap_h != height:
             vf = f"hwdownload,format=bgra,scale={width}:{height}:flags=lanczos,format=nv12"
         # 探测编码器链，找到可用编码器。硬编复用探测进程（省一次启动）；
         # 软编需降规格，探测进程释放后再按降规格重启。
@@ -457,7 +367,7 @@ class GPUStreamer:
         # than the desktop we must capture the native desktop and downscale,
         # otherwise the picture would be cropped. capture_w/h = native size.
         # vf already includes hwdownload (downscale from native when needed).
-        if self.soScale and _IS_WIN:
+        if self.soScale:
             # 软编降规格：无论是否 wan_downscale，都要从原生缩到目标尺寸。
             # vf 已有 hwdownload+scale（若 wan_downscale）；否则补一个 scale。
             if vf is None:
@@ -502,10 +412,7 @@ class GPUStreamer:
             _dbg("reusing probe process (no restart)")
         threading.Thread(target=self._read_loop, daemon=True).start()
         threading.Thread(target=self._err_loop, daemon=True).start()
-        # x11grab (Linux) produces frames on a fixed cadence even when the
-        # desktop is static — the Win32 nudge window is only needed for
-        # DXGI Desktop Duplication's change-driven delivery.
-        self._nudge = _NudgeWindow() if _IS_WIN else None
+        self._nudge = _NudgeWindow()
         _dbg(f"started {width}x{height} fps={self.fps} maxrate={maxrate} slices={self.slices} encoder={self._encoder} pid={self._proc.pid}")
 
     def _probe_encoder(self, vf, cap_w, cap_h, width, height,
@@ -513,14 +420,10 @@ class GPUStreamer:
         """探测编码器链，返回 (编码器名, 探测进程)。探测进程不终止——
         硬编复用为正式进程（省一次启动），软编由调用方决定是否重启降规格。"""
         self._err_buf = b""
-        self._vaapi_dev = None
-        for entry in self._encoder_chain():
-            enc = entry[0]
-            if enc == "h264_vaapi":
-                self._vaapi_dev = entry[1]
+        for enc, _ in self._encoder_chain():
             cmd = self._build_cmd(enc, vf, cap_w, cap_h, width, height,
                                   draw_mouse, fps, cq, gop, maxrate, bufsize, preset, slices)
-            _dbg(f"trying encoder: {enc}" + (f" ({self._vaapi_dev})" if enc == "h264_vaapi" else ""))
+            _dbg(f"trying encoder: {enc}")
             try:
                 proc = _popen_ffmpeg(cmd)
             except OSError as e:
@@ -553,16 +456,9 @@ class GPUStreamer:
             # 探测成功：进程保持运行，返回给调用方复用
             self._err_buf = err_buf + self._drain_stderr(proc)
             return enc, proc
-        raise RuntimeError("no usable H.264 encoder (vaapi/nvenc/qsv/libx264 all failed)")
+        raise RuntimeError("no usable H.264 encoder (nvenc/amf/qsv/libx264 all failed)")
 
     def _encoder_chain(self):
-        if not _IS_WIN:
-            # one vaapi attempt per render device, then NVIDIA NVENC (when the
-            # proprietary driver exposes it), then CPU fallback
-            chain = [("h264_vaapi", d) for d in sorted(glob.glob("/dev/dri/renderD*"))]
-            chain.append(("h264_nvenc", None))
-            chain.append(("libx264", None))
-            return chain
         return [("h264_nvenc", None), ("h264_amf", None), ("h264_qsv", None),
                 ("libx264", None)]
 
@@ -573,50 +469,6 @@ class GPUStreamer:
         # 之间互不参考,把损坏限制在本 slice 内。vaapi/amf/qsv 未验证,不加。
         slices = max(1, int(slices or 1))
         slice_args = ["-slices", str(slices)] if slices > 1 else []
-        if not _IS_WIN:
-            disp = os.environ.get("DISPLAY", ":0")
-            src = ["-f", "x11grab", "-framerate", str(fps),
-                   "-video_size", f"{cap_w}x{cap_h}",
-                   "-draw_mouse", "1" if draw_mouse else "0",
-                   "-i", disp]
-            scale = f"scale={width}:{height}:flags=lanczos," \
-                if (cap_w != width or cap_h != height) else ""
-            if enc == "h264_vaapi":
-                # CQP constant quality maps DeskBeam's cq directly; -bf 0 and
-                # forced IDR keep the GOP aligned like the NVENC path.
-                # Explicit device: multi-GPU boxes must probe/lock the right
-                # render node, not let ffmpeg guess.
-                vf = f"{scale}format=nv12,hwupload"
-                enc_args = ["-vaapi_device", self._vaapi_dev,
-                            "-c:v", "h264_vaapi",
-                            "-rc_mode", "CQP",
-                            "-global_quality", str(cq),
-                            "-bf", "0",
-                            "-g", str(gop), "-profile:v", "main"]
-            elif enc == "h264_nvenc":
-                # NVENC reads CPU frames directly (internal copy to GPU);
-                # same low-latency quality args as the Windows path.
-                vf = f"{scale}format=nv12"
-                enc_args = ["-c:v", "h264_nvenc",
-                            "-preset", preset, "-tune", "ll", "-zerolatency", "1",
-                            "-rc", "vbr", "-cq", str(cq), "-g", str(gop),
-                            "-b:v", "0",
-                            "-maxrate", maxrate, "-bufsize", bufsize,
-                            "-profile:v", "main", "-bf", "0",
-                            "-fflags", "nobuffer", "-flags", "low_delay"]
-                if slices > 1:
-                    enc_args += slice_args + ["-constrained-encoding", "1"]
-            else:  # libx264
-                vf = f"{scale}format=yuv420p"
-                enc_args = ["-c:v", "libx264",
-                            "-preset", "veryfast", "-tune", "zerolatency",
-                            "-profile:v", "main", "-crf", str(cq),
-                            "-g", str(gop)]
-                if slices > 1:
-                    enc_args += slice_args
-            return ([FFMPEG_EXE, "-hide_banner", "-loglevel", "error"]
-                    + src + ["-bsf:v", "h264_metadata=aud=insert"]
-                    + ["-vf", vf] + enc_args + ["-f", "h264", "-"])
         if enc == "h264_amf":
             # AMF 吃不了 ddagrab 的 d3d11 硬件帧，先 hwdownload 再喂编码器。
             # lowlatency_high_quality 兼顾延迟与画质；cqp 恒定质量（cq 映射到

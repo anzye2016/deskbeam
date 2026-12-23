@@ -65,8 +65,8 @@ function _telSnapshot(){
       wsAge:Math.round(now-(_wsOpenedAt||now)),
       stall:_stallStage,fail:_failStreak,
       nego:Math.round(Math.max(0,(_mediaDeadline||0)-now)),
-      ver:APPJS_VER,audio:_audioOn,jb:(typeof _jbTarget==='number'?_jbTarget:null),
-      loss:(_rtp&&_rtp.loss)||0,rtt:(typeof _lat==='number'?Math.round(_lat):null)});
+      ver:APPJS_VER,jb:(typeof _jbTarget==='number'?_jbTarget:null),
+      loss:(_rtp&&_rtp.loss)||0,rtt:Math.round(_rttNow||0)});
   }catch(_){}
 }
 setInterval(_telSnapshot,5000);
@@ -172,142 +172,21 @@ var st=document.getElementById('st');
   else start();
 })();
 
-document.addEventListener('mousedown',function(e){if(e.target.closest('.k,.send,.rec,.rec-mini,.ctl'))e.preventDefault();});
+document.addEventListener('mousedown',function(e){if(e.target.closest('.k,.send,.ctl'))e.preventDefault();});
 let ws=null,wsV=null,_so=false,_dm=false;
-var _px=0,_py=0,_mv=false,_ts=0,_vfps=30,_fts=[],_qmtx=0,_qmty=0,_qmp=false;
+var _px=0,_py=0,_mv=false,_vfps=30,_qmtx=0,_qmty=0,_qmp=false;
 var _mdP=false,_mdX=0,_mdY=0;
-var decoder=null;
-var _pc=null,_rtcDc=null;
+var _pc=null;
 var _rw=0,_rh=0,_rwr=0,_rhr=0,_pinching=false,_pinchEnded=false,_ps=0;
-var _wantKey=false,_wantKeyAt=0,_keyReqAt=0;
 var _iceServers=[];
 var _encName='';
-var RTPPref=false;
-var _prefManual=false;
-/* 传输方式选择:手动切换过则以手动为准;否则**默认一律 UDP(RTP)**,局域网也一样
-   —— 局域网过去走 TCP(端到端延迟遥测 + 自愈),现在统一走 UDP,少一套路径差异、
-   也省掉局域网切到 UDP 时那次 RTP 冷启动。
-   仍然强制 TCP 的只剩两种情况:SSH 隧道(只通 TCP)、浏览器没有 RTCPeerConnection。
-   _isLan 仍保留,但只用于输入等其它判断,不再影响传输选择。 */
-var _tunnel=false,_wantRtp=false;
-function _useUdp(){
-  if(_prefManual)return RTPPref;
-  if(_tunnel)return false;
-  if(typeof RTCPeerConnection==='undefined')return false;
-  return true;
-}
 var mb=document.getElementById('mb');
-/* Render queue: 解码后的帧在此等待绘制。有界突发摊平(旧"低延迟/顺滑"二选一
-   已移除,该策略为唯一行为):稳态帧均匀到达 → 来了就画,零额外延迟;网络突发
-   (Wi-Fi/TCP 成批投递) → 按帧间隔摊平出帧,显示窗上限 _BUF_RENDER_MS,超出丢
-   最旧的已解码帧(已解码帧可安全丢,不破坏参考链)。窗口有界 = 尾帧额外延迟
-   有界(3 帧窗最坏 +2 帧 ≈ 60ms),突发内容取"最新几帧"跳剪而非完整回放。 */
-var _rq=[],_arrQ=[],_rqMax=3,_stLast=0;
-/* 客户端缓冲预算(毫秒)。写死帧数是错的:同样的 16 帧在 55fps 是 290ms,
-   在 25fps 就是 640ms —— 那部分延迟完全白送。这里显式钉死"容忍多少毫秒
-   积压",两个预算分别对应解码积压与解码后未渲染的积压。
-   渲染预算 = 摊平显示窗:90ms(33fps 约 3 帧)。比旧"顺滑"的 150ms/5 帧
-   少一截尾帧延迟;2 帧突发(Wi-Fi 最常见批量)完整摊平无跳剪,更大突发
-   丢中间帧保尾帧延迟有界。 */
-var _BUF_DECODE_MS=250,_BUF_RENDER_MS=90,_dskipMax=16;
-var _rqTimer=null,_rqNext=0,_rqFirst=false,_rqIv=1000/33;
-function _rqStop(){
-  if(_rqTimer){clearTimeout(_rqTimer);_rqTimer=null;}
-  _rqFirst=false;_rqNext=0;
-  for(var i=0;i<_rq.length;i++){try{_rq[i].f.close();}catch(_){}}
-  _rq=[];_arrQ=[];
-  _latReset();
-}
-/* 绘制一张并结算统计(到达->上屏)。 */
-function _rqDrawOne(){
-  if(!_rq.length)return false;
-  var _it=_rq.shift(),f=_it.f;
-  try{
-    var tg=_gm?document.getElementById('gc'):cv;
-    /* 不加 desynchronized:个别驱动上反而造成主线程停顿,解码输出
-       回调被拖慢(fps 掉半)。缓存 context 本身仍是免每帧查找的开销。 */
-    var ctx=tg._dctx;
-    if(!ctx){ctx=tg.getContext('2d');tg._dctx=ctx;}
-    var _dt0=performance.now();
-    ctx.drawImage(f,0,0);
-    _aDrawS+=performance.now()-_dt0;_aDrawN++;
-    _aAdS+=performance.now()-_it.t;_aAdN++;
-  }catch(_){}
-  try{f.close();}catch(_){}
-  return true;
-}
-/* 摊平节拍器:每次只出一帧,按 _rqIv 排下一个 tick;队列空了就停表,
-   等下一帧到达时由 output 回调重新启动(所以稳态下不额外加延迟)。 */
-function _rqTick(){
-  _rqTimer=null;
-  var now=performance.now();
-  if(!_rqFirst){ if(!_rq.length)return; _rqFirst=true; _rqNext=now; }
-  if(now<_rqNext){_rqTimer=setTimeout(_rqTick,Math.max(1,_rqNext-now));return;}
-  _rqDrawOne();
-  _rqNext+=_rqIv;
-  if(_rqNext<now)_rqNext=now;      /* 落后就重置,不追帧 */
-  if(!_rq.length)return;           /* 队列空:停表,等下一帧 */
-  _rqTimer=setTimeout(_rqTick,Math.max(1,_rqNext-now));
-}
-function _rqStart(){
-  if(_rqTimer)return;
-  _rqTimer=setTimeout(_rqTick,0);
-}
-/* 解码失败要看得见:以前 configure 抛错被丢掉、error 回调只进 console,手机
-   上没有控制台,表现就是黑屏却查不出原因。 */
 function _decoderFail(msg){
   try{st.textContent=msg;st.style.color='var(--accent)';}catch(_){}
   console.error('Decoder:',msg);
 }
 function _setupDecoder(m){
-  if(typeof VideoDecoder==='undefined'){_decoderFail('浏览器不支持 WebCodecs');return false;}
-  _rqStop();_rw=m.width;_rh=m.height;_rwr=m.raw_width||_rw;_rhr=m.raw_height||_rh;_ts=0;_vfps=m.fps||30;_latIv=1000/_vfps;_rqIv=1000/_vfps;_latArrPrev=0;
-  _dskipMax=Math.max(3,Math.round(_vfps*_BUF_DECODE_MS/1000));
-  _rqMax=Math.max(2,Math.round(_vfps*_BUF_RENDER_MS/1000));
-  /* 这次要走 RTP:上面的状态(坐标映射/帧率等)照常设好,但**不建 WebCodecs
-     解码器** —— RTP 一帧都不会经过它。那个"建了就扔"的空转正是最容易冒出一个
-     虚假解码器错误的地方,而 _decoderFail 会把状态栏永久涂红。 */
-  if(_wantRtp){
-    if(decoder){try{decoder.close();}catch(ex){}decoder=null;}
-    return false;
-  }
-  if(decoder){try{decoder.close();}catch(ex){}decoder=null;}
-  var vd=document.getElementById('vd');if(vd)vd.style.display='none';
-  var tg=_gm?document.getElementById('gc'):cv;
-  tg.style.display='';tg.width=_rw;tg.height=_rh;_zReset();
-  decoder=new VideoDecoder({
-    output:function(f){
-      var n=performance.now();_fts.push(n);_fts.length>10&&_fts.shift();
-      var _nw=performance.now();
-      if(_nw-_stLast>500){
-        _stLast=_nw;
-        var fps=_fts.length<3?0:Math.min(120,Math.round((_fts.length-1)*1000/(_fts[_fts.length-1]-_fts[0])));
-        st.textContent='LIVE '+String(fps).padStart(3,'0')+'fps';st.style.color='';
-      }
-      /* 到达时刻从 WS 收帧处随解码链路一路带到绘制:VideoDecoder 一进一出
-         与输入 1:1(H.264 无 B 帧,不重排),FIFO 空说明失配,退化为当前时刻。
-         这里先结算"到达->解码输出"(排队+解码),差值即"解码->上屏"
-         (渲染队列+主线程调度+绘制),后者才是 Worker 化能改善的部分。 */
-      var _at=_arrQ.length?_arrQ.shift():performance.now();
-      _aDecS+=performance.now()-_at;_aDecN++;
-      _rq.push({f:f,t:_at});
-      if(_rq.length>_rqMax){try{_rq.shift().f.close();}catch(_){}_aDr++;}
-      _rqStart();
-    },
-    error:function(e){_decoderFail('解码错误');_arrQ=[];}
-  });
-  /* 不加 optimizeForLatency:实测会强制低吞吐解码路径,1440p@55
-     掉到 ~30fps(编码侧已 -bf 0 无重排,不需要它)。 */
-  /* 服务端按实际分辨率/编码器算 codec(旧值写死 Baseline 3.1,而 1440p 实为
-     Main 5.0):先问浏览器是否接受,不接受就说清楚,别黑屏。 */
-  if(VideoDecoder.isConfigSupported){
-    VideoDecoder.isConfigSupported({codec:m.codec}).then(function(s){
-      if(!s.supported)_decoderFail('解码器不支持 '+m.codec);
-    }).catch(function(){_decoderFail('解码器检查失败 '+m.codec);});
-  }
-  try{decoder.configure({codec:m.codec});}catch(e){_decoderFail('配置失败 '+m.codec);return false;}
-  _fts=[];
-  return true;
+  _rw=m.width;_rh=m.height;_rwr=m.raw_width||_rw;_rhr=m.raw_height||_rh;_vfps=m.fps||30;
 }
 /* ── 播放启动 / 世代守卫 ──────────────────────────────────────────────
    play() 会因三类原因失败,症状都表现为"连上了但黑屏",必须分开处理:
@@ -358,96 +237,16 @@ function _tapPlayEl(){
 function _showTapPlay(){var el=_tapPlayEl();if(el)el.style.display='block';}
 function _hideTapPlay(){var el=document.getElementById('tpmsg');if(el)el.style.display='none';}
 
-/* ── 声音开关 ─────────────────────────────────────────────────────────
-   音频只在 RTP/UDP 路径存在(服务端 screen_config 的 audio 字段),TCP 路径
-   没有音频通道 —— 所以按钮**只在 UDP 模式出现**,并且放在设置卡片里"传输"
-   和"详细统计"之间:标题栏在手机窄屏上已经很挤,空间留给状态和模式。
-
-   默认静音是必须的:<video> 带 muted+autoplay 才能自动起播,一旦解除静音,
-   浏览器自动播放策略就会拦下 —— 所以解开静音这个动作本身就是用户手势,
-   正好满足策略要求,不需要额外弹窗。 */
-var _audioOn=false,_audioFound=false,_audioDev='';
-/* 收到但**未并在听**时的音频轨(见 _applyMute)。它留在 PC 里,所以
-   `_audioFound` 仍为真、声音按钮语义不变、也不需要重协商。 */
-var _audioTrack=null;
-function _paintSnd(b){
-  if(!b)return;
-  /* 按钮文字只留最短的状态词(手机窄屏空间紧张):"TCP"/"UDP"、"声音"/"静音"、
-     "统计开"/"统计关"。完整说明放在 title 提示里,不占版面。 */
-  b.textContent=_audioFound?(_audioOn?'声音':'静音'):'无音轨';
-  b.disabled=!_audioFound;
-  b.style.opacity=_audioFound?'':'0.5';
-  b.title=_audioFound
-    ?((_audioOn?'关闭电脑声音':'播放电脑声音')+(_audioDev?('（'+_audioDev+'）'):''))
-    :'当前没有音轨:需要服务端 audio_enabled=true,且能采到系统声音';
-  b.classList.toggle('on',_audioOn&&_audioFound);
-}
-function _sndBtn(){
-  /* 只更新已存在的按钮。设置卡片是临时创建的,没打开时这里是 no-op。 */
-  var b=document.getElementById('snd');
-  _paintSnd(b);
-  return b;
-}
-function _audioRow(container){
-  if(!_useUdp())return null;      /* 只有 UDP(RTP) 模式提供电脑声音 */
-  var b=document.createElement('button');
-  b.id='snd';b.type='button';
-  b.style.cssText='flex:1;height:36px;border:1px solid var(--border);'
-    +'background:var(--surface);color:var(--dim);font-family:inherit;'
-    +'font-size:12px;cursor:pointer';
-  b.addEventListener('click',function(ev){
-    ev.stopPropagation();ev.preventDefault();
-    if(!_audioFound)return;
-    _audioOn=!_audioOn;_applyMute();_paintSnd(b);
-  });
-  container.appendChild(b);
-  /* 直接绘制手上这个元素,不要走 getElementById:_openPanel 是先把整棵
-     DOM 建好再 appendChild 到 body 的,此刻按钮还不在文档里,查不到。 */
-  _paintSnd(b);
-  return b;
-}
-/* 更新设置卡片里的"声音来源"那一行。卡片没打开时是 no-op。
-   el 可选:_openPanel 内部调它时必须把元素**直接传进来**,因为那时整棵 DOM 还没
-   appendChild 到 body,getElementById 查不到(踩过两次的同一个坑)。 */
-function _paintSrc(el){
-  var v=el||document.getElementById('asrcV');
-  if(!v)return;
-  v.style.color=_audioFound?'var(--text)':'var(--dim)';
-  v.style.fontWeight=_audioFound?'700':'';
-  v.textContent=_audioFound?(_audioDev||'未知设备'):'未启用';
-}
-function _applyMute(){
-  ['vd','gv'].forEach(function(id){
-    var v=document.getElementById(id);
-    if(v)v.muted=!_audioOn;
-  });
-  /* 静音时把音频轨从 <video> 的流里摘掉、解除静音时并回去 —— 只有在流里
-     的轨道才会被播放/解码,也才让 Chrome 产生 A/V 对齐的约束。 */
-  if(_audioTrack){
-    var s=document.getElementById('vd'),g=document.getElementById('gv');
-    var ms=(g&&g.srcObject)||(s&&s.srcObject);
-    if(ms&&ms.addTrack){
-      try{
-        if(_audioOn)ms.addTrack(_audioTrack);
-        else if(ms.getTracks&&ms.getTracks().indexOf(_audioTrack)>=0)ms.removeTrack(_audioTrack);
-      }catch(_){}
-    }
-  }
-  /* 解除静音后如果播放被策略中断,这里用同一手势重试一次。 */
-  if(_audioOn){var v=_vidEl();if(v)_playVid(v);}
-}
-
 /* 离开 RTP 时清理:RTP 用独立的 <video>+PeerConnection,不清理会让 _rtpMode
    残留(缩放/点击命中仍指向已隐藏的 <video>)、旧 PC 继续收流。 */
 function _teardownRtp(){
   if(_rtpTimer){clearTimeout(_rtpTimer);_rtpTimer=null;}
   if(_rtpStatTimer){clearInterval(_rtpStatTimer);_rtpStatTimer=null;}
-  _jbRecv=null;_jbRecvA=null;_audioTrack=null;_avStream=null;
+  _jbRecv=null;_avStream=null;
   if(_rtpMode){
     _rtpMode=false;
     _vidGen++;                     /* 换源:让在途的 play() 结果作废 */
     _hideTapPlay();
-    _audioFound=false;_sndBtn();   /* 音轨随 PC 一起消失;下次 screen_config 再定 */
     var vd=document.getElementById('vd');
     if(vd){try{vd.srcObject=null;}catch(_){}vd.style.display='none';}
     /* gv 也要清:GYRO 模式下画面在 gv 上,只清 vd 会留下一个挂着旧 MediaStream
@@ -468,35 +267,11 @@ function _startRtpStats(pc){
     if(!_rtpMode||_pc!==pc)return;
     pc.getStats().then(function(rep){
       if(!_rtpMode||_pc!==pc)return;
-      var s=null,sa=null;
+      var s=null;
       rep.forEach(function(r){
-        if(r.type!=='inbound-rtp')return;
-        var k=r.kind||r.mediaType;
-        if(k==='video')s=r;
-        else if(k==='audio')sa=r;
+        if(r.type==='inbound-rtp'&&(r.kind||r.mediaType)==='video')s=r;
       });
       if(!s)return;
-      /* 音频侧的抖动缓冲驻留。**这是"RTT 很低、局域网却出现一两秒延迟"最可能的
-         来源**:Chrome 的 NetEq 缓冲能涨到秒级,而 <video> 同时承载音视频时,播放器
-         会把视频**拖到与音频对齐**。以前只取视频的 inbound-rtp,从没测过它。 */
-      var abd=-1,arx=-1,aem=-1;
-      if(sa&&sa.jitterBufferDelay!=null&&sa.jitterBufferEmittedCount>0)
-        abd=(sa.jitterBufferDelay/sa.jitterBufferEmittedCount)*1000;
-      if(sa){
-        /* 收/出两个**速率**。只有"驻留时间"分不出下面这两种完全不同的故障:
-             音出≈50/s 而驻留在涨 -> 接收端在放,但播放速率慢于 RTP 时钟(漂移)
-             音出远小于 50/s       -> 接收端根本没在消费音频(没播/被挂起)
-           两者修法毫无共同点,所以必须把速率也显示出来。 */
-        var _an=performance.now()/1000;
-        if(_aPrev.t&&_an>_aPrev.t){
-          var _dt=_an-_aPrev.t;
-          if(sa.packetsReceived!=null&&_aPrev.rx!=null)
-            arx=Math.round((sa.packetsReceived-_aPrev.rx)/_dt);
-          if(sa.jitterBufferEmittedCount!=null&&_aPrev.em!=null)
-            aem=Math.round((sa.jitterBufferEmittedCount-_aPrev.em)/_dt);
-        }
-        _aPrev={t:_an,rx:sa.packetsReceived,em:sa.jitterBufferEmittedCount};
-      }
       var lost=s.packetsLost||0,recv=s.packetsReceived||0,tot=lost+recv;
       var jbd=s.jitterBufferDelay,jbe=s.jitterBufferEmittedCount;
       var rx=0;
@@ -511,11 +286,8 @@ function _startRtpStats(pc){
         freeze:s.freezeCount||0,
         nack:s.nackCount||0,
         rx:rx,
-        ab:abd,
-        arx:arx,
-        aem:aem,
-        jit:(s.jitter||0)*1000,  /* Chrome 报的 RTP 到达间隔抖动(≠缓冲驻留) */
-        jbt:_jbTarget            /* 我们给浏览器设的 jitterBufferTarget */
+        jit:(s.jitter||0)*1000,
+        jbt:_jbTarget
       };
       _jbAuto(s);
     }).catch(function(){});
@@ -525,22 +297,10 @@ function _startRtpStats(pc){
 }
 function _sendScreenMode(){
   if(!(wsV&&wsV.readyState===WebSocket.OPEN))return '';
-  var fmt;
-  if(_useUdp())fmt='rtp';
-  else fmt='tcp';
-  /* 记住这次要用哪条传输:_setupDecoder 据此决定要不要建 WebCodecs 解码器。
-     RTP 的画面由 <video> 渲染,建出来的解码器一帧都收不到、随即被 _rtpRecv 关掉。 */
-  _wantRtp=(fmt==='rtp');
-  if(fmt!=='rtp')_teardownRtp();
-  /* 协商宽限期:这期间无帧是正常的,不能触发帧停滞看门狗。
-     RTP 冷启动最坏 ~5.5s(服务端切流让位 ≤2s + 编码器探测 0.5s +
-     first_frame ≤2s + offer),而看门狗阈值是 5s —— 不给宽限期就会在会话
-     即将成功的瞬间把它拆掉重来,表现成"切 UDP 进画面特别慢甚至进不去"。 */
   _mediaDeadline=performance.now()+_NEGO_MS;
-  if(fmt==='rtp')wsV.send(JSON.stringify({type:'set_mode',screen:true,format:'rtp'}));
-  else wsV.send(JSON.stringify({type:'set_mode',screen:true}));
-  _clog('send_mode',fmt+' udp='+_useUdp()+' manual='+_prefManual);
-  return fmt;
+  wsV.send(JSON.stringify({type:'set_mode',screen:true,format:'rtp'}));
+  _clog('send_mode','rtp');
+  return 'rtp';
 }
 function _startScreenVideo(){
   _sendScreenMode();
@@ -553,20 +313,15 @@ function sm(on){
        反而没人管,只能等 13s 协商超时或者手动刷新(极小概率,但确实发生过)。 */
     _lastFrameAt=performance.now();
     sw.style.overflow='hidden';document.getElementById('ph').style.display='none';
-    document.getElementById('pz').style.display='';document.getElementById('ph').innerHTML='';_fts=[];
+    document.getElementById('pz').style.display='';document.getElementById('ph').innerHTML='';
     if(wsV&&wsV.readyState===WebSocket.OPEN){
-      var fmt=_sendScreenMode();
-      if(fmt==='rtp'){
-        // UDP 协商超时兜底:服务端冷启动 RTP(切流让位 ≤2s + 编码器探测 0.5s +
-        // first_frame ≤2s + offer)最坏 ~5s,给 8s 余量;超时才回退 TCP。
-        if(_rtpTimer){clearTimeout(_rtpTimer);}
-        _rtpTimer=setTimeout(function(){_rtpTimer=null;if(!_rtpMode)_negoTimeout();},_NEGO_MS);
-      }
+      _sendScreenMode();
+      if(_rtpTimer)clearTimeout(_rtpTimer);
+      _rtpTimer=setTimeout(function(){_rtpTimer=null;if(!_rtpMode)_negoTimeout();},_NEGO_MS);
     }
   }else{
-    _setPaused(false);_fts=[];st.textContent='LIVE';_rqStop();
-    if(decoder){try{decoder.close();}catch(e){}decoder=null;}
-    _teardownRtp();_rtcDc=null;
+    _setPaused(false);st.textContent='LIVE';
+    _teardownRtp();
     var vd=document.getElementById('vd');if(vd){vd.style.display='none';}
     cv.style.display='none';document.getElementById('ph').style.display='';
     document.getElementById('ph').innerHTML='<div class=ph>REMOTE MODE</div>';
@@ -576,7 +331,7 @@ function sm(on){
   }
 }
 mb.addEventListener('click',function(){sm(!_so);});
-var _ENC_LABELS={h264_nvenc:'NVENC (NVIDIA)',h264_amf:'AMF (AMD)',h264_qsv:'QSV (Intel)',h264_vaapi:'VAAPI (Linux HW)',libx264:'x264 软编 (CPU)'};
+var _ENC_LABELS={h264_nvenc:'NVENC (NVIDIA)',h264_amf:'AMF (AMD)',h264_qsv:'QSV (Intel)',libx264:'x264 软编 (CPU)'};
 function _openPanel(){
   var d=document.createElement('div');
   /* padding 让卡片不贴屏幕边(窄屏上也是安全的:可用宽度会先于 max-width 生效)。 */
@@ -611,24 +366,6 @@ function _openPanel(){
     (deg?(_rwr+'×'+_rhr+' → '):'')+_rw+'×'+_rh+' @ '+Math.round(_vfps)+'fps'+
     (deg?' <span style="color:var(--accent)">降级</span>':'')+'</span>';
   st.appendChild(rn);
-  /* 声音来源:回环采的是 Windows 的哪个输出设备。**必须直接写出来**——
-     "没声音"最常见的原因就是采到的不是你正在用的那个设备,而手机上没法悬停
-     看 title(触摸屏没有 hover)。只在 UDP 模式显示,因为音频本身就是 UDP 专属。
-     设备名来自服务端,可能含 ()& 等字符,所以用 textContent 而不是 innerHTML。 */
-  if(_useUdp()){
-    var an=document.createElement('div');
-    an.id='asrc';
-    /* overflow-wrap:设备名是任意的 WASAPI 名字,可能很长且没有空格;
-       不设的话会横向撑破设置卡片。 */
-    an.style.cssText='overflow-wrap:anywhere';
-    var a1=document.createElement('span');
-    a1.style.color='var(--dim)';a1.textContent='声音来源 ';
-    var a2=document.createElement('span');
-    a2.id='asrcV';
-    an.appendChild(a1);an.appendChild(a2);
-    st.appendChild(an);
-    _paintSrc(a2);
-  }
   b.appendChild(st);
   var row=document.createElement('div');row.style.cssText='display:flex;gap:8px';
   b.appendChild(row);
@@ -646,33 +383,6 @@ function _openPanel(){
   g.style.cssText='flex:1;height:36px;border:1px solid var(--border);background:var(--surface);color:'+(_gm?'var(--green)':'var(--dim)')+';font-family:inherit;font-size:12px;cursor:pointer';
   g.onclick=function(){d.remove();_gyToggle();};
   rowG.appendChild(g);
-  /* 本地 ASR 开关:放在 GYRO 与 DARK 之间。状态存在**服务端**(config.json 的
-     asr_local_enabled),所以刷新浏览器、重启服务都保持 —— 不用 localStorage。 */
-  var asB=document.createElement('button');
-  var _asrLocal=true;
-  /* **不靠颜色区分**:按钮文字直接显示当前走哪条路(本地ASR / 在线ASR),
-     配色与同排其它按钮一致(不绿)。 */
-  var _paintAsr=function(){
-    asB.textContent=_asrLocal?'本地ASR':'在线ASR';
-    asB.title=_asrLocal
-      ?'当前:本地优先(本地失败会回退在线)。点一下 -> 只用在线'
-      :'当前:只用在线 API。点一下 -> 切回本地优先';
-    asB.style.cssText='flex:1;height:36px;border:1px solid var(--border);background:var(--surface);'
-      +'color:var(--dim);font-family:inherit;font-size:12px;cursor:pointer';
-  };
-  _paintAsr();
-  asB.onclick=function(){
-    var want=!_asrLocal;
-    fetch(_BASE+'/asr_local?on='+(want?'1':'0'),{credentials:'include',cache:'no-store'})
-      .then(function(r){return r.ok?r.text():null;})
-      .then(function(t){if(t){_asrLocal=t.indexOf('on')===0;_paintAsr();}})
-      .catch(function(){});
-  };
-  rowG.appendChild(asB);
-  fetch(_BASE+'/asr_local',{credentials:'include',cache:'no-store'})
-    .then(function(r){return r.ok?r.text():null;})
-    .then(function(t){if(t){_asrLocal=t.indexOf('on')===0;_paintAsr();}})
-    .catch(function(){});
   var th=document.createElement('button');
   /* 显示**当前模式**(与 本地ASR 按钮一致):暗色就显示 DARK,亮色显示 LIGHT。
    原来是显示"点了会变成什么"(暗色时显示 LIGHT),容易看反。 */
@@ -709,39 +419,7 @@ th.textContent=document.documentElement.classList.contains('dark')?'DARK':'LIGHT
       })
       .catch(function(){la.disabled=false;});
   };
-  /* 传输方式 + 详细统计开关:同一行,放在 LAN ACCESS 之上。
-     - 传输:手动切换后不再受隧道/能力探测的自动选择影响。
-     - 详细统计:关=日常只显示 R(延迟);开=按传输显示 TCP/UDP 各自统计(含丢包)。
-       状态存 localStorage,下次打开保持。 */
-  var rowT=document.createElement('div');rowT.style.cssText='display:flex;gap:8px';
-  b.appendChild(rowT);
-  var u=document.createElement('button');
-  u.textContent=(_useUdp()?'UDP':'TCP');
-  u.title='传输方式:UDP(RTP) / TCP。手动选过之后不再自动切换';
-  u.style.cssText='flex:1;height:36px;border:1px solid var(--border);background:var(--surface);color:var(--dim);font-family:inherit;font-size:12px;cursor:pointer';
-  u.onclick=function(){
-    d.remove();
-    /* 首次手动切换:先把"当前自动选择的结果"固化成手动偏好,再翻转。否则
-       RTPPref 初值 false 在"自动=UDP"(WAN/Tailscale)时会 !false=true,第一次
-       点击仍选 UDP,要再点一次才会切成 TCP。 */
-    if(!_prefManual){RTPPref=_useUdp();_prefManual=true;}
-    RTPPref=!RTPPref;
-    /* 用户明确表达意图,解除 _rtpFail 的失败退避锁。否则一次 RTP 失败会让 TCP
-       兜底被禁用 30 秒(_rtpRetry 只随时间/刷新复位),期间怎么切都不推流 ——
-       现象就是"必须刷新浏览器才能恢复"。 */
-    _rtpRetry=0;
-    if(_so)sm(true);
-  };
-  rowT.appendChild(u);
-  /* 声音开关(仅 UDP 模式出现):夹在"传输"和"详细统计"之间 */
-  _audioRow(rowT);
-  var dg=document.createElement('button');
-  dg.textContent='统计'+(_DIAG?'开':'关');
-  dg.title='标题栏显示当前传输的详细统计(含丢包/丢帧);关=只显示 R 延迟';
-  dg.style.cssText='flex:1;height:36px;border:1px solid var(--border);background:var(--surface);color:var(--dim);font-family:inherit;font-size:12px;cursor:pointer';
-  dg.onclick=function(){d.remove();_diagToggle();};
-  rowT.appendChild(dg);
-  /* 分辨率 + 帧率：**自定义下拉**（原生 <select> 里放不了输入框）。
+  /* 分辨率 + 帧率：  /* 分辨率 + 帧率：**自定义下拉**（原生 <select> 里放不了输入框）。
      每一行 = 分辨率 + 自己的帧率输入框：
        * 留空        → 只改分辨率
        * 填了        → 分辨率 + 帧率一起改（两个一起生效，不会互相打架）
@@ -920,11 +598,7 @@ function cn(){
     try{
       var m=JSON.parse(e.data);
       if(m.type==='hello'){
-        var wasTun=_tunnel,wasLan=_isLan;
-        _iceServers=m.iceServers||[];_isLan=m.lan!==false;_tunnel=m.tunnel===true;
-        // hello 可能晚于 wsV onopen 到达。隧道/LAN 判定变化时重新选择传输
-        // (隧道或局域网 → TCP;WAN/Tailscale → UDP)。手动切换过则不干预。
-        if(wasTun!==_tunnel&&!_prefManual&&(_so||_gm))sm(true);
+        _iceServers=m.iceServers||[];_isLan=m.lan!==false;
         if(!m.streaming){document.getElementById('mb').style.display='none';}
         if(m.espConfig){
           _espRelay=m.espConfig.relayUrl;_espToken=m.espConfig.token;_espDev=m.espConfig.device;_espLockPw=m.espConfig.lockPassword||'';_espLockEnter=m.espConfig.lockEnter===true;
@@ -942,8 +616,6 @@ function cn(){
       }else if(m.type==='pong'){
         if(typeof m.t==='number'){
           var _s=performance.now()-m.t;
-          _aRttS+=_s;_aRttN++;
-          /* 拥塞判据用近期值(短 EMA),不用 30s 均值:均值会把 5s 的突发抹平 */
           _rttNow=_rttNow?_rttNow*0.6+_s*0.4:_s;
         }
       }
@@ -951,10 +623,8 @@ function cn(){
   };
 }
 function cnV(){
-  _bitrateTier=0;_tierSince=0;
   var p=location.protocol==='https:'?'wss':'ws';
   wsV=new WebSocket(p+'://'+location.host+_BASE+'/ws');
-  wsV.binaryType='arraybuffer';
   wsV.onopen=function(){
     /* 重连后把两种覆盖提示都清掉。以前只清 _paused，如果卡的是
        "未检测到活动显示输出"(_noSig)，重连不会收掉它。 */
@@ -971,26 +641,9 @@ function cnV(){
       try{
         var m=JSON.parse(e.data);
         if(m.type==='screen_config'){
-          _setNoSignal(false);       /* 开始推流了,把"无输出"提示收掉 */
+          _setNoSignal(false);
           _encName=m.enc||'';
           _setupDecoder(m);
-          /* 服务端只在 RTP 路径建音轨;TCP/WebRTC 兜底一律 audio:false。
-             按钮只在真有音轨时出现,避免用户点了没反应。 */
-          _audioFound=m.audio===true;
-          _audioDev=m.audio_device||'';
-          /* **不要**在这里把 _audioOn 清成 false。它表达的是"用户想不想听",
-             不是"当前通道有没有音频"。清掉之后:UDP(开声音)→ TCP(没有音频通道)
-             → 切回 UDP,声音会默认是关的,用户每切一次传输就得重新点一遍。
-             元素是否静音交给 _applyMute 处理,音轨回来后 _rtpRecv 会按 _audioOn
-             自动恢复。 */
-          _applyMute();
-          _sndBtn();
-        }else if(m.type==='audio_device'){
-          /* 服务端切换了采集设备(Windows 默认播放设备被改):更新设置卡片里的
-             "声音来源"那一行。卡片是临时创建的,没打开时 _paintSrc 是 no-op,
-             下次打开会读到新的 _audioDev。 */
-          _audioDev=m.device||'';
-          _paintSrc();
         }else if(m.type==='state'){
           /* **服务端状态是权威**：收到就和本地比对，不一致就以它为准重绘。
              这样即使丢了 screen_paused / screen_resumed 里的某一条，
@@ -1034,43 +687,6 @@ function cnV(){
           console.error('RTP failed:',m.reason);_rtpFail();
         }
       }catch(_){}
-    }else if(e.data instanceof ArrayBuffer){
-      var v=new Uint8Array(e.data);
-      if(v.length<5)return;
-      var isKey=v[0]===1,h264=v.subarray(5);
-      var seq=0;
-      for(var i=0;i<4;i++)seq=seq*256+v[1+i];
-      var _na=performance.now();
-      if(_latArrPrev){var _d=_na-_latArrPrev;if(_d>5&&_d<250)_latIv=_latIv*0.92+_d*0.08;}
-      _latArrPrev=_na;
-      _lastFrameAt=_na;
-      _aFrame++;
-      _rxNow+=v.length;
-      _aBufS+=(decoder?decoder.decodeQueueSize:0)+_rq.length;_aBufN++;
-      _latMeasure(seq);_bitrateAdapt();
-      if(decoder&&decoder.state==='configured'){
-        /* 仅解码器真饱和(decodeQueueSize 深积压)时跳 delta 等 key。
-           渲染队列 _rq 存的是已解码帧,丢了不破坏参考链——由解码回调里
-           原有的"丢最旧"处理,这里绝不能按 _rq 跳帧,否则渲染稍慢就
-           循环进入 GOP 级冻结。 */
-        if(isKey){_wantKey=false;_keyReqAt=0;}
-        if(!isKey&&decoder.decodeQueueSize>_dskipMax){
-          /* 积压丢 delta 等 key:长 GOP 下(如 WAN 3s)等待太久会长时间
-             冻结,主动向服务器请求关键帧(服务端重启编码器强制 IDR)。
-             但仅在"链路突发"时请求:若本端本来就在持续丢帧(手机跟不上),
-             请求只会让服务端反复重启 ffmpeg,越帮越忙。 */
-          var _nk=performance.now();
-          if(!_wantKey){_wantKey=true;_wantKeyAt=_nk;}
-          if(_nk-_wantKeyAt>600&&_nk-_keyReqAt>3000&&_pDrop<5&&wsV&&wsV.readyState===WebSocket.OPEN){
-            _keyReqAt=_nk;
-            wsV.send(JSON.stringify({type:'request_keyframe'}));
-          }
-          _aDd++;
-          return;
-        }
-        var c=new EncodedVideoChunk({type:isKey?'key':'delta',timestamp:_ts,data:h264});_ts+=Math.round(1000000/_vfps);
-        try{decoder.decode(c);_arrQ.push(_na);}catch(_){}
-      }
     }
   };
 }
@@ -1081,13 +697,12 @@ function cnV(){
    NACK/PLI 处理,无需自建协议。信令(offer/answer/ICE)复用 /ws。 */
 /* 前端版本标记：只为排查"你加载的是哪一版 app.js"。改前端就 +1。
    WS 连上时上报一次，服务端写进 gpu_stream_debug.txt。 */
-var APPJS_VER='2026-11-07.4';
-var _rtpMode=false,_rtpRetry=0,_rtpTimer=null;
+var APPJS_VER='2026-12-23.3';
+var _rtpMode=false,_rtpTimer=null;
 /* 当前 RTP 会话的合成流(音视频轨并进同一条,见 pc.ontrack)。
    进出 GYRO 靠 _attachStream 把它改挂到另一个 <video>,而不是重新协商。 */
 var _avStream=null;
-/* RTP 模式的接收统计(每 2s 采一次 pc.getStats()):丢包% / 抖动缓冲ms / 解码丢帧 /
-   卡顿次数 / NACK。只在标题栏"详细统计"开启且处于 RTP 模式时显示。 */
+/* 只在后台做 RTP 抖动缓冲调参：每 2s 采一次 pc.getStats()，不再对外显示。 */
 var _rtp={loss:0,jb:0,dropped:0,freeze:0,nack:0,rx:0},_rtpStatTimer=null;
 function _rtpRecv(m){
   /* 过期 offer 守卫:服务端处理 set_mode{format:'rtp'} 时有一段"等 TCP sender
@@ -1096,10 +711,8 @@ function _rtpRecv(m){
      RTP 通道上:PC 停在 new/checking,oniceconnectionstatechange 不会触发
      failed,而下面又会清掉 _rtpTimer,于是没有任何东西会把它救回来,表现为
      永久黑屏、只有刷新页面才行。所以只在自己确实还要 RTP 时才接受。 */
-  if(!_so||!_useUdp()){
-    if(wsV&&wsV.readyState===WebSocket.OPEN){
-      wsV.send(JSON.stringify({type:'set_mode',screen:!!_so}));
-    }
+  if(!_so){
+    if(wsV&&wsV.readyState===WebSocket.OPEN)wsV.send(JSON.stringify({type:'set_mode',screen:false}));
     return;
   }
   if(_rtpTimer){clearTimeout(_rtpTimer);_rtpTimer=null;}
@@ -1111,38 +724,15 @@ function _rtpRecv(m){
   _setPaused(false);
   _setNoSignal(false);
   try{if(_pc){_pc.close();}}catch(_){}
-  // RTP 画面由 <video> 渲染,screen_config 触发的 WebCodecs 解码器用不上,
-  // 关掉省资源(不影响 _rw/_rh 坐标映射,它们已在 _setupDecoder 里设好)。
-  if(decoder){try{decoder.close();}catch(_){}decoder=null;}
   var pc=new RTCPeerConnection({iceServers:_iceServers});_pc=pc;
   /* aiortc 给每条 track 分配各自的 msid,所以视频与音频是两个独立的
      MediaStream。这里自己合成一条再挂到 <video> 上:解除静音后有声音,而且
      音视频同属一个播放器,由它自己做 A/V 对齐。 */
   _avStream=new MediaStream();
   pc.ontrack=function(e){
-    if(!e.track)return;
+    if(!e.track||e.track.kind!=='video')return;
     _clog('ontrack',e.track.kind);
-    if(e.track.kind==='video'){try{_avStream.addTrack(e.track);}catch(_){}}
-    if(e.track.kind!=='video'){
-      /* 音频轨只并进 MediaStream,绝不重设 srcObject —— 那会把视频轨挤掉。 */
-      /* **静音时先不并进去**:同一个 <video> 同时承载音视频时,Chrome 会为
-         A/V 对齐多缓冲视频(实测 ~200ms)并在手机上多占 CPU —— 而客户端
-         默认就是静音,等于一直在白付这笔开销。轨道留在 PC 里(不动按钮
-         语义、不重协商),解除静音时再并回去,立即生效。 */
-      _audioTrack=e.track;
-      if(_audioOn){try{_avStream.addTrack(e.track);}catch(_){}}
-      /* 音频接收端也要设缓冲目标(以前这里直接 return,音频侧从没设过,
-         于是按 Chrome 默认自由生长并拖住视频,见 _JB_AUDIO_MS 处的实测)。 */
-      var _ra=pc.getReceivers().find(function(r){
-        return r.track&&r.track.kind==='audio';});
-      if(_ra){
-        _jbRecvA=_ra;
-        try{if('jitterBufferTarget' in _ra)_ra.jitterBufferTarget=_JB_AUDIO_MS;}catch(_){}
-        try{if('playoutDelayHint' in _ra)_ra.playoutDelayHint=_JB_AUDIO_MS/1000;}catch(_){}
-      }
-      _audioFound=true;_sndBtn();
-      return;
-    }
+    try{_avStream.addTrack(e.track);}catch(_){}
     var tv=_gm?document.getElementById('gv'):document.getElementById('vd');
     if(_gm){document.getElementById('gc').style.display='none';}
     else{cv.style.display='none';}
@@ -1152,22 +742,17 @@ function _rtpRecv(m){
     _jbRecv=_recv||null;_jbTarget=0;_jbClean=0;_jbPrev={freeze:0,nack:0};
     _jbApply();
     _vidGen++;                     /* 新流:让在途的 play() 结果作废 */
-    tv.muted=!_audioOn;            /* 保持用户已选的静音状态 */
+    tv.muted=true;
     tv.srcObject=_avStream;
     _playVid(tv);
     _rtpMode=true;
     _startRtpStats(pc);
-    // RTP 模式画面由 <video> 直接渲染,不经过 VideoDecoder,帧率/延迟
-    // 显示逻辑(decoder.output)不触发。用 requestVideoFrameCallback 统计
-    // 实际渲染帧率填充标题栏;延迟无帧序号可测,只显示帧率。
+    // 用 requestVideoFrameCallback 统计实际渲染帧率并刷新帧停滞看门狗。
     if(tv.requestVideoFrameCallback){
       var _rfStart=0,_rfCount=0,_rfLast=0;
       var _rfTick=function(now){
         if(!_rtpMode)return;
-        _lastFrameAt=now;  // 帧停滞看门狗也覆盖 RTP 模式(否则误判无帧频繁重连)
-        /* 收到帧 = 桌面已经回来了。清掉可能滞留的"已暂停/无活动显示输出"提示:
-           服务端的 screen_resumed 偶尔会丢(采样被 gating、状态卡住等),而画面
-           明明在动 —— 不能因为一条通知没到就一直挂着提示页。 */
+        _lastFrameAt=now;
         _frameN=(typeof _frameN==='number'?_frameN:0)+1;
         if(_paused)_setPaused(false);
         if(_noSig)_setNoSignal(false);
@@ -1185,8 +770,7 @@ function _rtpRecv(m){
     }else{
       _clog('novfc','requestVideoFrameCallback 不可用');
     }
-    // RTP 模式若未收到 screen_config(兜底),从视频实际尺寸初始化坐标映射
-    // (_rw/_rh 客户端显示尺寸,_rwr/_rhr 远程桌面原生分辨率)。
+    // 若未收到 screen_config(兜底),从视频实际尺寸初始化坐标映射。
     tv.addEventListener('loadedmetadata',function(){
       if(!_rw&&!_rh){_rw=tv.videoWidth;_rh=tv.videoHeight;}
       if(!_rwr&&!_rhr){_rwr=tv.videoWidth;_rhr=tv.videoHeight;}
@@ -1233,150 +817,23 @@ function _rtpRecv(m){
   }).catch(function(ex){console.error('RTP answer:',ex);_rtpFail();});
 }
 function _rtpFail(){
-  var _delay=_recoverBackoff();     /* 连续失败:1/2/4/8/16/30s 退避,别每 14s 撞一次 */
-  try{console.warn('RTP fail -> fallback (retry='+_rtpRetry+', ws='+(wsV&&wsV.readyState)
-    +', streak='+_failStreak+', nextRecover='+Math.round(_delay)+'ms)');}catch(_){}
+  var _delay=_recoverBackoff();     /* 连续失败:1/2/4/8/16/30s 退避 */
+  try{console.warn('RTP fail (ws='+(wsV&&wsV.readyState)+', streak='+_failStreak
+    +', nextRecover='+Math.round(_delay)+'ms)');}catch(_){}
   _teardownRtp();
   _rtpMode=false;
-  /* 只回退不粘死:不再改 _prefManual/RTPPref——一次失败就锁死 TCP 会让
-     本会话怎么点都回不到 UDP,只有刷新页面(内存偏好重置)才行。现在失败
-     后自动选择、下次点击或重连都仍可重试 UDP。 */
-  /* 只有**真正发出去**才算用掉这次兜底。原来先 `_rtpRetry++` 再判断 WS 是否 OPEN:
-     WS 正在重连的瞬间发不出去,次数却被用掉 -> 之后 30 秒内再没有 TCP 兜底,
-     只能刷新页面(与"极小概率打开就没画面"的现象一致)。 */
-  if(_rtpRetry<1&&wsV&&wsV.readyState===WebSocket.OPEN){
-    _rtpRetry++;
-    wsV.send(JSON.stringify({type:'set_mode',screen:true}));
-  }
-  setTimeout(function(){_rtpRetry=0;},30000);
+  if(_rtpTimer){clearTimeout(_rtpTimer);_rtpTimer=null;}
+  /* 只有 RTP 一条路:按退避时间重新发 set_mode{format:'rtp'} 再协商。
+     失败不会永久锁死,重连/下次点击也会重试。 */
+  _rtpTimer=setTimeout(function(){
+    _rtpTimer=null;
+    if(!_so||_rtpMode||!(wsV&&wsV.readyState===WebSocket.OPEN))return;
+    _sendScreenMode();
+    _rtpTimer=setTimeout(function(){_rtpTimer=null;if(!_rtpMode)_negoTimeout();},_NEGO_MS);
+  },_delay);
 }
-
-/* 端到端延迟:服务端每帧带一个单调帧序号。客户端只用本地时钟
-   performance.now()——不比较两端时钟。期望帧间隔用实测到达间隔的
-   EMA 自适应(不用配置 fps),这样实际帧率低于配置时不会积累出
-   虚假延迟;真正的停顿(丢包/卡顿/渲染积压)仍会让延迟冲高触发重连。 */
-var _latS0=-1,_latA0=0,_latLast=-1;
-var _latIv=1000/30;
-var _latArrPrev=0;
-var _lat=0,_latOver=null,_latLastRefresh=0;
-/* _lat 的重锚定次数(序号空洞造成的重新对表 + 负向漂移保护)。这是判断"看到的延迟
-   是真实排队、还是估算器自己漂了"的关键:重锚频繁就说明这个数不可信。
-   _lat 原来只喂给重连/码率分档、从不显示,所以这一点一直没法判断。 */
-var _latReanchor=0;
-/* 自本会话首帧以来,播放层累积落后了多少 ms(由 rVFC 的 mediaTime 推出)。
-   绝对值无意义(媒体时间轴起点未知),**变化量才是"画面落后了多少"** ——
-   这正是"刷新后正常、随后逐步变大"那个量的直接读数。见 _rfTick。
-   负值 = 尚未量到(浏览器没给 mediaTime)。 */
-var _plNow=-1,_plBase=null,_plDrop=0;
-/* 采样"当前播放位置"并换算成播放滞后。
-   最初用的是 rVFC 的 metadata.mediaTime,但实测(2026-10-10)Chrome 对这条
-   live MediaStream **两分钟里一次都没给过**,读数恒为 '-'。改用
-   video.currentTime —— 它同样是媒体时间轴上的"当前播放点",所以
-       lag = performance.now()/1000 - currentTime
-   的绝对值仍然无意义(起点未知),但**自本会话首个采样以来的变化量**就是
-   "画面又落后了多少"。每 tick(500ms)采一次即可,不需要逐帧。
-   同时记 droppedVideoFrames:它可以分辨两种机制 ——
-       Chrome 靠丢帧追上(丢帧数增长) vs 靠延后显示(丢帧 0 而滞后增长)。 */
-function _plSample(){
-  if(!_rtpMode)return;
-  var el=_gm?document.getElementById('gv'):document.getElementById('vd');
-  if(!el)return;
-  try{var q=el.getVideoPlaybackQuality&&el.getVideoPlaybackQuality();
-      if(q)_plDrop=q.droppedVideoFrames||0;}catch(_){}
-  var ct=el.currentTime;
-  if(!(ct>0))return;                      /* 还没开始播 */
-  var v=performance.now()/1000-ct;
-  if(_plBase===null){_plBase=v;return;}
-  _plNow=Math.round((v-_plBase)*1000);
-}
-/* 音频 inbound-rtp 上一次的累计值+时刻,用来算"每秒收/出"速率。 */
-var _aPrev={t:0,rx:null,em:null};
-var _LAT_LIMIT=1500;      // 触发阈值 ms
-var _LAT_COOLDOWN=60000;  // 一次刷新后的冷却 ms
-var _latReconCnt=0;       // 连续快速触发计数(风暴抑制)
-function _latReset(){
-  _latS0=-1;_latA0=0;_latLast=-1;
-  _lat=0;_latOver=null;_lastFrameAt=performance.now();
-}
-function _latMeasure(seq){
-  var now=performance.now();
-  if(_latS0<0){_latS0=seq;_latA0=now;_latLast=seq;_lat=0;_latOver=null;return;}
-  if(seq!==_latLast+1){_latReanchor++;_latS0=seq;_latA0=now;_latLast=seq;_lat=0;_latOver=null;return;}
-  _latLast=seq;
-  _lat=now-(_latA0+(seq-_latS0)*_latIv);
-  /* _lat = 实际到达 - 按 _latIv 外推的预期,而 _latIv 是到达间隔的 EMA:
-     一旦它偏大(经历过低帧率/突发期),_lat 会单向漂成负数且永不自愈(实测到过
-     负几万),让依赖它的重连与分档形同虚设。离谱值直接重新锚定,截住漂移。 */
-  if(_lat<-1000){_latReanchor++;_latS0=seq;_latA0=now;_latLast=seq;_lat=0;_latOver=null;return;}
-  if(_lat>_LAT_LIMIT){
-    if(_latOver===null)_latOver=now;
-    else if(now-_latOver>500&&now-_latLastRefresh>_LAT_COOLDOWN){
-      /* 风暴抑制:接收端/CPU 瞬时停顿会让延迟冲高,重连治不了它,反而
-         每次冷却到期就再断一次(用户看到"卡到自动刷新")。连续触发时
-         指数退避:第 2 次 3 分钟冷却,第 3 次 10 分钟,>=4 次不再自动
-         重连(画面最多延迟累积,不再打断)。正常网络不足 1.5s 时计数
-         每 10 分钟自然衰减归零。 */
-      _latReconCnt++;
-      if(_latReconCnt>=4){
-        _latOver=null;
-        return;
-      }
-      var cd=_latReconCnt===1?_LAT_COOLDOWN:(_latReconCnt===2?180000:600000);
-      _latLastRefresh=now+_LAT_COOLDOWN-cd; /* 借用冷却比较,等效延长 */
-      _latCooldownUntil=now+cd;
-      _latOver=null;_latReset();
-      if(wsV){_logClose('lat_over');wsV.close();}
-    }
-  }else{
-    _latOver=null;
-    if(_lat<200&&now-(_latCooldownUntil||0)>600000)_latReconCnt=0;
-  }
-}
-var _latCooldownUntil=0;
-/* ── 网络/播放质量显示:RTT(cmd 通道 ping/pong)+ 丢帧率(本端没播出来的帧)。
-   WebSocket 跑在 TCP 上,链路丢包会被重传消化成"晚到"而不是"缺帧",
-   所以按帧序号空洞统计的丢包率恒为 0,没有信息量。这里改为统计真正
-   未播出的帧:解码器积压时跳过的 delta + 渲染队列满时丢掉的旧帧。
-   该数值取代原先 LIVE 状态栏的延迟值;延迟测量本身保留,仍用于重连与码率分档。
-   所有显示值都按 30 秒窗口取平均(速率类 = 窗口内总和 / 窗口帧数),进度显示为
-   [n/30s],读满 30 秒即为完整的 30 秒平均。 ── */
-var _WIN=30,_winT0=performance.now(),_winSec=0;
-/* 标题栏"详细统计"开关(可持久化,默认关):
-   关 = 日常,只显示 R(最近一次 ping 的 RTT),与传输方式无关;
-   开 = 按传输方式显示各自的统计,口径为 30 秒窗口平均(带 [n/30s] 进度):
-        TCP → 解码/上屏/缓冲/丢帧(解·渲)/绘制;
-        UDP(RTP) → 丢包%/抖动缓冲/解码丢帧/卡顿次数/NACK(来自 pc.getStats())。
-   切换:设置卡片里的"详细统计"按钮,或直接点标题栏上的那串数字。 */
-var _DIAG=false;
-/* 键名带 _v2:做一次性重置 —— 早前版本 _DIAG 曾写死 true,旧键可能残留 '1',
-   换键后默认回到"关";之后的开/关照常持久化。 */
-try{_DIAG=localStorage.getItem('deskbeam_diag_v2')==='1';}catch(_){}
-function _diagToggle(){
-  _DIAG=!_DIAG;
-  try{localStorage.setItem('deskbeam_diag_v2',_DIAG?'1':'0');}catch(_){}
-  _netText();
-}
-/* RTP 抖动缓冲自动调参(旧"最小/自适应"手动开关已移除):jitterBufferTarget 在
-   0~80ms 间按卡顿信号自动升降 —— 出现卡顿/NACK 就按实测抖动抬缓冲(2×jitter,
-   保底 30ms),连续 12s 干净则逐档降回 0(稳态零额外延迟)。运行期直接改
-   jitterBufferTarget 即生效(标准允许),不需要重新协商。 */
-/* 注意:这个目标值**对 Chrome 的视频抖动缓冲没有杠杆作用**(2026-10-10 实测,
-   见 AGENTS.md):同一个会话里把下限从 0 调到 40~55ms,`视缓` 反而 158->197ms。
-   保留它是因为网络真有抖动时"按 NACK/卡顿抬缓冲"仍然有意义,但**不要**把
-   "降低视频延迟"寄托在它身上 —— 平峰期的实际驻留由 Chrome 自己决定。 */
+/* RTP 视频抖动缓冲自动调参：0~80ms，卡顿/NACK 就抬，连续干净则降回 0。 */
 var _jbTarget=0,_jbClean=0,_jbRecv=null,_jbPrev={freeze:0,nack:0};
-/* 音频接收端的缓冲目标:**固定值,不参与 _jbAuto** —— 那个调节器是按视频的
-   NACK/卡顿信号设计的。实测音频 RTP 到达抖动只有 8ms、一包 20ms,60ms 有
-   3 倍余量。实测数据(2026-10-10):音缓 251ms > 视缓 153ms,而播放器要让
-   音视频对齐 —— 音频缓冲高了会把视频一起拖住(表现是"操作不跟手")。
-   声音若出现断续就把这个值调大;若还嫌延迟大可以试 40。 */
-/* 实测:设 60ms 时 `音缓` 仍在 173-213ms(高出 110-150ms)。压到 0 是判别实验:
-     音缓 明显下降且 视缓 跟着降 -> 超出的部分由我们的目标决定,0 就是最优,皆大欢喜
-     音缓 仍 ~200ms             -> 那是**手机音频输出设备**的缓冲,我们控制不了;
-                                    唯一的杠杆是"干脆不发这条音轨"(见 AGENTS.md 实测)
-   历史上 Tailscale 一直是 UDP,而加音轨之前画面跟手、之后滞后 ~200ms,所以
-   音轨(Chrome 的 A/V 对齐)就是这段延迟的来源。若声音出现断续就把值调回 60/100。 */
-var _jbRecvA=null,_JB_AUDIO_MS=0;
 function _jbApply(){
   if(!_jbRecv)return;
   try{if('jitterBufferTarget' in _jbRecv)_jbRecv.jitterBufferTarget=_jbTarget;}catch(_){}
@@ -1391,88 +848,26 @@ function _jbAuto(s){
   if(dF>0||dN>0){
     _jbClean=0;
     t=Math.min(80,Math.max(t+30,Math.round(jitMs*2),30));
-  }else if(t>0&&++_jbClean>=6){   /* 每 tick 2s → 12s 干净降一档 */
-    _jbClean=3;                   /* 再过 6s 继续降,直到 0 */
+  }else if(t>0&&++_jbClean>=6){
+    _jbClean=3;
     t=Math.max(0,t-25);
   }
   if(t!==_jbTarget){_jbTarget=t;_jbApply();}
 }
-var _rtt=0,_rttNow=0,_bufMs=0,_adMs=0,_decMs=0,_drawMs=0,_pDrop=0,_pDd=0,_pDr=0;
-var _rxNow=0,_rxK=0;   /* 下行速率:TCP 每秒统计收到的视频帧字节 → _rxK(KB/s) */
-/* _rtt = 30 秒窗口平均 RTT(详细统计用,与其它窗口值口径一致);
-   _rttNow = 最近一次 ping 的 RTT 短 EMA(日常模式用)。 */
-var _aRttS=0,_aRttN=0,_aFrame=0,_aDd=0,_aDr=0,_aBufS=0,_aBufN=0,_aDrawS=0,_aDrawN=0,_aAdS=0,_aAdN=0,_aDecS=0,_aDecN=0;
+/* 标题栏只保留最基本的延迟显示：cmd 通道 ping/pong 的短 EMA。 */
+var _rttNow=0;
 var _stEl=document.getElementById('st'),_netSpan=null;
 if(_stEl&&_stEl.parentNode){
   _netSpan=document.createElement('span');
   _netSpan.className='net-info';      /* Full 档据此隐藏 */
   _netSpan.style.cssText='margin-left:6px;color:var(--dim);font-size:10px';
-  _netSpan.style.cursor='pointer';
-  _netSpan.title='点击切换详细统计';
-  _netSpan.addEventListener('click',_diagToggle);
   _stEl.parentNode.insertBefore(_netSpan,_stEl.nextSibling);
 }
 function _netText(){
   if(!_netSpan)return;
-  if(_aRttN)_rtt=_aRttS/_aRttN;
-  if(_aBufN)_bufMs=(_aBufS/_aBufN)*_latIv;
-  if(_aAdN)_adMs=_aAdS/_aAdN;
-  if(_aDecN)_decMs=_aDecS/_aDecN;
-  if(_aDrawN)_drawMs=_aDrawS/_aDrawN;
-  if(_aFrame){_pDrop=(_aDd+_aDr)*100/_aFrame;_pDd=_aDd*100/_aFrame;_pDr=_aDr*100/_aFrame;}
-  var _rt=_DIAG
-    ?(_rtt>0?Math.round(_rtt)+'ms':'-')
-    :(_rttNow>0?Math.round(_rttNow)+'ms':'-');
-  if(!_DIAG){
-    /* 日常:只显示 R(最近一次 ping 的 RTT)。关闭时连丢包/丢帧一并隐藏 */
-    _netSpan.textContent='R'+_rt;
-    return;
-  }
-  var _w='['+Math.floor(Math.min(_WIN,_winSec))+'/'+_WIN+'s] ';
-  if(_rtpMode){
-    /* UDP(RTP):浏览器原生接收统计(pc.getStats(),每 2s 采样)。
-       标签务必名副其实 —— 原来那个数标成"抖动"其实是**视频抖动缓冲的驻留时间**
-       (jitterBufferDelay/EmittedCount),和网络抖动相差甚远,曾直接导致误判
-       (以为局域网抖动 200ms,其实是我们自己的缓冲加了 200ms 延迟),所以改叫"视缓"。 */
-    _netSpan.textContent=_w+'R'+_rt+
-      ' 延迟'+Math.round(_lat)+'ms'+          /* 端到端视频延迟估计(以前只做重连判据) */
-      ' 播放滞后'+(_plNow<0?'-':_plNow)+'ms'+  /* 自首帧以来播放层累积落后(本会话) */
-      ' 丢帧'+_plDrop+                          /* getVideoPlaybackQuality().droppedVideoFrames */
-      ' 重锚'+_latReanchor+                    /* 本窗口内延迟估计被重置的次数 */
-      ' 视缓'+Math.round(_rtp.jb)+'ms'+        /* 视频抖动缓冲驻留 */
-      ' 网抖'+Math.round(_rtp.jit||0)+'ms'+    /* Chrome 报的到达间隔抖动 */
-      ' 缓目标'+(_rtp.jbt!=null?_rtp.jbt:'-')+'ms'+  /* 我们的 jitterBufferTarget */
-      ' 音缓'+(_rtp.ab>=0?Math.round(_rtp.ab)+'ms':'-')+  /* 音频抖动缓冲驻留 */
-      ' 音收'+(_rtp.arx>=0?_rtp.arx:'-')+'/s'+             /* 音频包到达速率(健康 50/s) */
-      ' 音出'+(_rtp.aem>=0?_rtp.aem:'-')+'/s'+             /* 音频包播出版速率(健康 50/s) */
-      ' 丢包'+_rtp.loss.toFixed(1)+'%'+
-      ' 解丢'+_rtp.dropped+
-      ' 卡顿'+_rtp.freeze+
-      ' NACK'+_rtp.nack+
-      ' ↓'+Math.round(_rtp.rx||0)+'K/s';
-    return;
-  }
-  /* TCP:WebCodecs 解码 + canvas 绘制链表 */
-  _netSpan.textContent=_w+'R'+_rt+
-    ' 解码'+Math.round(_decMs)+'ms'+
-    ' 上屏'+Math.round(_adMs)+'ms'+
-    ' 缓冲'+Math.round(_bufMs)+'ms'+
-    ' 丢帧'+_pDrop.toFixed(1)+'%(解'+_pDd.toFixed(1)+' 渲'+_pDr.toFixed(1)+')'+
-    ' 绘制'+_drawMs.toFixed(1)+'ms'+
-    ' ↓'+Math.round(_rxK)+'K/s';
+  _netSpan.textContent='R'+(_rttNow>0?Math.round(_rttNow)+'ms':'-');
 }
-setInterval(function(){
-  _winSec=(performance.now()-_winT0)/1000;
-  _rxK=_rxNow/1024;_rxNow=0;
-  _plSample();
-  _netText();
-  if(_winSec>=_WIN){
-    _winT0=performance.now();_winSec=0;
-    _aRttS=0;_aRttN=0;_aFrame=0;_aDd=0;_aDr=0;
-    _latReanchor=0;  /* 与 [n/30s] 前缀口径一致:本窗口内的重锚次数 */
-    _aBufS=0;_aBufN=0;_aDrawS=0;_aDrawN=0;_aAdS=0;_aAdN=0;_aDecS=0;_aDecN=0;
-  }
-},1000);
+setInterval(_netText,1000);
 setInterval(function(){
   if(ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'ping',t:performance.now()}));
 },2000);
@@ -1628,15 +1023,10 @@ function _recoverMedia(){
     if(_rtpMode){
       _teardownRtp();                    /* 关掉旧 PeerConnection,ws 不动 */
       _rtpMode=false;
-    }else if(decoder){
-      try{decoder.close();}catch(_){}
-      decoder=null;_arrQ=[];
     }
-    var fmt=_sendScreenMode();           /* 让服务端重出 offer / 重推流 */
-    if(fmt==='rtp'){
-      if(_rtpTimer){clearTimeout(_rtpTimer);}
-      _rtpTimer=setTimeout(function(){_rtpTimer=null;if(!_rtpMode)_negoTimeout();},_NEGO_MS);
-    }
+    _sendScreenMode();                   /* 让服务端重出 offer / 重推流 */
+    if(_rtpTimer)clearTimeout(_rtpTimer);
+    _rtpTimer=setTimeout(function(){_rtpTimer=null;if(!_rtpMode)_negoTimeout();},_NEGO_MS);
   }catch(e){console.error('recoverMedia:',e);}
 }
 setInterval(function(){
@@ -1678,35 +1068,6 @@ function _frameStall(){
   if(wsV){_logClose('stall_stage2');wsV.close();}
 }
 setInterval(_frameStall,1000);
-/* ── 码率分档:判据用 RTT,不再用 _lat。_lat 靠帧间隔外推、会漂移,拿它当
-   拥塞信号不可靠;RTT 由 ping/pong 直接测量,而"比历史最小 RTT 高出多少"
-   是标准的排队拥塞指标,并能随链路自动标定(_rttBase 取历史最小值)。
-   三档:0 全速 / 1 中度 / 2 严重。升档需持续 5s(排除一次性抖动),降档每档
-   20s(避免来回切)。阈值可按标题栏实测的 RTT 再调。 ── */
-var _bitrateTier=0,_tierSince=0,_tierHighAt=0,_rttBase=0;
-function _bitrateAdapt(){
-  if(!_rttNow)return;
-  var now=performance.now();
-  if(!_rttBase||_rttNow<_rttBase)_rttBase=_rttNow;
-  var over=_rttNow-_rttBase;          /* 相对最优链路的额外排队(ms) */
-  if(over>80){
-    if(!_tierHighAt)_tierHighAt=now;
-    if(_bitrateTier<2&&over>200&&now-_tierHighAt>5000){
-      _bitrateTier=2;_tierHighAt=0;_tierSince=now;
-      if(wsV&&wsV.readyState===WebSocket.OPEN)wsV.send(JSON.stringify({type:'bitrate_adapt',tier:_bitrateTier}));
-    }else if(_bitrateTier<1&&now-_tierHighAt>5000){
-      _bitrateTier=1;_tierHighAt=0;_tierSince=now;
-      if(wsV&&wsV.readyState===WebSocket.OPEN)wsV.send(JSON.stringify({type:'bitrate_adapt',tier:_bitrateTier}));
-    }
-  }else{
-    _tierHighAt=0;
-    if(over<30&&_bitrateTier>0&&now-_tierSince>20000){
-      _bitrateTier--;_tierSince=now;
-      if(wsV&&wsV.readyState===WebSocket.OPEN)wsV.send(JSON.stringify({type:'bitrate_adapt',tier:_bitrateTier}));
-    }
-  }
-}
-
 /* ── 画面缩放/平移：只用 transform，不再切换排版 ──
    以前捏合靠加/去 body.full 上的 .pinching 类，在「flex 居中 + object-fit:contain
    留黑边」与「block 左上 + height:auto 铺满」两套布局间硬切，再改 canvas 的
@@ -1722,9 +1083,7 @@ function _zMinK(){return document.body.classList.contains('full')?1:0.5;}
    GYRO 模式是 gv,TCP 模式是 canvas。缩放/命中必须以它为准,否则 RTP 模式下
    双指缩放与点击坐标映射会作用到隐藏的 canvas 上而失效。 */
 function _vidEl(){
-  if(_rtpMode||cv.style.display==='none')return document.getElementById(_gm?'gv':'vd');
-  if(_gm)return document.getElementById('gv');
-  return cv;
+  return document.getElementById(_gm?'gv':'vd');
 }
 function _zApply(){
   var el=_vidEl();
@@ -1881,11 +1240,9 @@ ta.addEventListener('mouseup',function(e){var wasClick=_mdP&&e.button===0;_mdP=f
 
 function sendCmd(obj){
   var s=JSON.stringify(obj);
-  if(_rtcDc&&_rtcDc.readyState==='open')_rtcDc.send(s);
-  else if(ws&&ws.readyState===WebSocket.OPEN)ws.send(s);
-  if(_rtcDc&&(_rtcDc.readyState==='closing'||_rtcDc.readyState==='closed'))_rtcDc=null;
+  if(ws&&ws.readyState===WebSocket.OPEN)ws.send(s);
 }
-var _gy=false,_gsX=20,_gsY=15,_gyLast=0,_gm=false,_gPrevSo=false,_gAcc=true;
+var _gy=false,_gsX=20,_gsY=15,_gyLast=0,_gm=false,_gPrevSo=false,_gAcc=false;
 var _gShSt=false,_gShRel=null;
 function _gSetAcc(on){
   _gAcc=on;
@@ -1932,7 +1289,7 @@ function _attachStream(which){
     tgt.style.display='block';
     if(other)other.style.display='none';
     _vidGen++;                 /* 换源:让在途的 play() 结果作废 */
-    tgt.muted=!_audioOn;       /* 保持用户已选的静音状态 */
+    tgt.muted=true;
     _playVid(tgt);
     return true;
   }catch(_){return false;}
@@ -1943,17 +1300,17 @@ function _gyEnter(){
     if(document.body.classList.contains('full'))zs(Z.length-2);
     if(_dm){_dm=false;sendCmd({type:'mouse_up'});}
     document.getElementById('gyroPage').classList.add('on');
+    /* 进入 GYRO 默认：GAME 关 + VIDEO 关（不自动起流/不搬画面）。
+       之前已打开的 SCREEN 会在退出时由 _gPrevSo 恢复。 */
+    _gAcc=false;
     var ggb=document.getElementById('ggb');
-    if(ggb){if(_gAcc)ggb.classList.add('on');else ggb.classList.remove('on');}
+    if(ggb)ggb.classList.remove('on');
     _gyStart();
     var cb=document.getElementById('gcb');
-    /* 画面搬到 GYRO 的 <video>。屏幕本来就是开的、流也在 -> 只搬流,
-       不要协商(那会各触发一次 RTP 冷启动并互相撞车,见 _attachStream)。 */
-    if(!_so)sm(true);
-    else if(!_attachStream('gv'))sm(true);
-    if(_so){cb.classList.add('on');}else{cb.classList.remove('on');}
-    _gyShowCam(_so);
-    _gySetView(_so);
+    cb.classList.remove('on');
+    if(_so)sm(false);
+    _gyShowCam(false);
+    _gySetView(false);
   });
 }
 function _gyExit(){
@@ -2229,86 +1586,13 @@ function _tapEl(el,fn,nocancel){if(!el)return;
   el.addEventListener('touchend',f,{passive:false});
   el.addEventListener('touchcancel',f);
 }
-var sn=document.getElementById('sn'),rc=document.getElementById('rc'),rr=document.getElementById('rr');
+var sn=document.getElementById('sn'),rr=document.getElementById('rr');
 sn.addEventListener('click',function(){
   var t=ti.value;
   if(!t){ _focusTouch(); return; }          /* 空输入也把焦点还给触摸板 */
   sendCmd({type:'type_text',text:t.replace(/\n/g,' ')});ti.value='';_focusTouch();
 });
-var _rr=false,_ac=null,_st=null,_ch=[];var _te=0,_ci=null;
-var _pxc=null,_pxb=false;
-var _awUrl=URL.createObjectURL(new Blob(
-  ["class P extends AudioWorkletProcessor{process(i,o){const c=i[0][0];for(let n=0;n<c.length;n++)o[0][0][n]=c[n];this.port.postMessage(new Float32Array(c));return true}}registerProcessor('r',P);"],
-  {type:'application/javascript'}
-));
-function _warmCtx(){
-  if(_pxc||_pxb)return;
-  _pxb=true;
-  var ac=new(window.AudioContext||window.webkitAudioContext)({sampleRate:16000});
-  ac.audioWorklet.addModule(_awUrl).then(function(){_pxc=ac;_pxb=false;}).catch(function(){_pxb=false;});
-}
-document.addEventListener('touchstart',_warmCtx,{once:true});document.addEventListener('mousedown',_warmCtx,{once:true});
-function wv(s,sr){
-  var b=new ArrayBuffer(44+s.length*2),v=new DataView(b);
-  var w=function(p,s){for(var i=0;i<s.length;i++)v.setUint8(p+i,s.charCodeAt(i));};
-  w(0,'RIFF');v.setUint32(4,36+s.length*2,true);w(8,'WAVE');w(12,'fmt ');
-  v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
-  v.setUint32(24,sr,true);v.setUint32(28,sr*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);
-  w(36,'data');v.setUint32(40,s.length*2,true);
-  for(var i=0;i<s.length;i++)v.setInt16(44+i*2,Math.round(Math.max(-1,Math.min(1,s[i]))*32767),true);
-  return new Blob([b],{type:'audio/wav'});
-}
-function _fc(){
-  var l=_ch.reduce(function(s,c){return s+c.length;},0);
-  if(!l)return;
-  var sa=new Float32Array(l),off=0;
-  _ch.forEach(function(c){sa.set(c,off);off+=c.length;});
-  if(ws&&ws.readyState===WebSocket.OPEN){_ch=[];ws.send(wv(sa,16000));}
-}
-function rs(){
-  if(_rr)return;
-  _rr=true;_ch=[];_ci=setInterval(_fc,2000);
-  _recBtn.textContent=_recBtn.classList.contains('rec-mini')?'S':'\u25a0 Stop';
-  _recBtn.parentElement.classList.add('recording');
-  navigator.mediaDevices.getUserMedia({audio:true}).then(function(s){
-    if(!_rr){s.getTracks().forEach(function(t){t.stop();});return}
-    _st=s;
-    if(_pxc&&_pxc.state==='suspended')_pxc.resume();
-    _ac=_pxc||new(window.AudioContext||window.webkitAudioContext)({sampleRate:16000});
-    var src=_ac.createMediaStreamSource(_st);
-    var load=_pxc?Promise.resolve():_ac.audioWorklet.addModule(_awUrl);
-    load.then(function(){
-      var nd=new AudioWorkletNode(_ac,'r',{channelCount:1});
-      nd.port.onmessage=function(e){if(_rr)_ch.push(e.data);};
-      src.connect(nd);
-    }).catch(function(){re(true);});
-  }).catch(function(){re(true);});
-}
-function re(si){
-  if(!_rr)return;
-  _rr=false;
-  if(_ci){clearInterval(_ci);_ci=null;}
-  _fc();
-  if(ws&&ws.readyState===WebSocket.OPEN)ws.send(JSON.stringify({type:'voice_end'}));
-  _recBtn.textContent=_recBtn.classList.contains('rec-mini')?'R':'REC';
-  _recBtn.parentElement.classList.remove('recording');
-  if(_st){_st.getTracks().forEach(function(t){t.stop();});_st=null;}
-  if(_ac)_ac.close();
-  _ac=null;_pxc=null;_pxb=false;
-  setTimeout(_warmCtx,0);
-}
-var _pt=0,_wr=false;
-function _rcD(){_pt=Date.now();_wr=_rr;rs();}
-function _rcU(){if(!_rr||_pt===0)return;if(_wr||Date.now()-_pt>=300)re();}
-function _bindRec(b){
-  b.addEventListener('mousedown',function(){_recBtn=b;_rcD();});
-  b.addEventListener('mouseup',_rcU);
-  b.addEventListener('mouseleave',function(){if(_rr)re();});
-  b.addEventListener('touchstart',function(e){e.preventDefault();_recBtn=b;_rcD();});
-  b.addEventListener('touchend',function(e){e.preventDefault();_rcU();});
-  b.addEventListener('touchcancel',function(e){e.preventDefault();if(_rr)re();});
-}
-var _recBtn=rc;_bindRec(rc);
+var _te=0;
 /* Full 档(标题栏)的四颗快捷:L / R / 滚轮上 / 滚轮下。
    **跟随鼠标行的 ESP 页**:那两行在 Full 档是 display:none,如果这四颗还只发
    DeskBeam,Full 档下 ESP 就完全用不了。语义与鼠标行一致:
@@ -2583,15 +1867,11 @@ function _contentRect(el){
     clearHold(); tid=-1; releaseHeld();
   },{passive:true});
 })();
-/* ── GYRO input row (text + voice, like main page) ── */
-var gti=document.getElementById('gti'),gsn=document.getElementById('gsn'),grc=document.getElementById('grc');
+/* ── GYRO input row ── */
+var gti=document.getElementById('gti'),gsn=document.getElementById('gsn');
 if(gsn){
   gsn.addEventListener('click',function(){var t=gti.value;if(!t)return;sendCmd({type:'type_text',text:t.replace(/\n/g,' ')});gti.value='';document.getElementById('gta').focus();});
 }
-if(grc){
-  _bindRec(grc);
-}
-
 cn();cnV();
 /* ═══════════════════════════════════════════════════════════════════════════
    按钮行分页:普通 / ESP

@@ -26,11 +26,6 @@ pyinstaller --onefile --noconsole --uac-admin ^
     --hidden-import sendinput ^
     --hidden-import gpu_stream ^
     --hidden-import rtp_stream ^
-    --hidden-import dxcam ^
-    --hidden-import audio_stream ^
-    --hidden-import numpy ^
-    --collect-all pyaudiowpatch ^
-    --hidden-import _portaudiowpatch ^
     --collect-all av ^
     --collect-all aiortc ^
     --hidden-import aiortc.rtcrtpsender ^
@@ -52,7 +47,7 @@ echo To deploy, copy these files to the target machine:
 echo   DeskBeam.exe
 echo   config.json          (set ffmpeg_url to auto-download ffmpeg, or place
 echo                         ffmpeg\ffmpeg.exe next to the exe for GPU streaming;
-echo                         without it the exe falls back to the CPU dxcam
+echo                         without it the exe cannot stream)
 echo                         pipeline)
 echo   cert.pem  (or generate one)
 echo.
