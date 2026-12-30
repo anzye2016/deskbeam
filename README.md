@@ -1,89 +1,69 @@
 # DeskBeam
 
-> **Backup-Lite（slim-backup）** — 备用机精简版：仅支持 **Windows 被控端 + UDP/RTP 视频**。
-> 已移除：音频回传、语音输入/ASR、Linux 支持、TCP/WebCodecs/WebRTC 回退。
-> 下文仍保留部分旧功能说明作为历史参考；所有界面与当前行为以此为准。
+用手机或平板的浏览器控制 Windows 桌面。只想移动鼠标、翻页或输入文字时，可以关闭画面，减少流量。需要看桌面时，再打开实时视频。
 
-基于浏览器的桌面串流与远程遥控（Windows / Ubuntu X11） —— 手机、平板、任意浏览器，随时随地控制你的电脑。
+| 模式 | 用法 |
+| --- | --- |
+| **REMOTE** | 把手机当触控板，使用鼠标键、滚轮、快捷键和文字输入。 |
+| **SCREEN** | 查看实时桌面，双指缩放画面，在画面上操作。 |
+| **GYRO** | 利用手机陀螺仪移动光标。进入后可按需开启 VIDEO 或 GAME。 |
 
-**不用装客户端**：浏览器打开网页就能用。
-
-## 功能
-
-| 能力 | 说明 |
-|---|---|
-| 桌面串流 | 硬件编码（Windows：ddagrab→NVENC/AMF/QSV；Ubuntu X11：x11grab→VAAPI），低延迟、CPU 占用低 |
-| 双传输 | **默认 UDP/RTP**（局域网亦然）：丢包不阻塞后续帧，码率随网络自动升降档；也可手动切回 TCP |
-| 触控板遥控 | 手机屏幕当触摸板，多指缩放（0.5x~10x）、滑动、点击、**按住不动 = 按住左键**（可拖拽） |
-| 快捷键 | 常用快捷键（Ctrl+C/V、Alt+Tab、Win、F5 等），支持多指同时按住 |
-| GYRO 激光笔 | 手机陀螺仪当激光笔，晃动机身移动光标，配翻页键讲 PPT |
-| 声音回传 | UDP 下把电脑声音一并传过来（WASAPI 回环 → Opus），带**自动增益**，不同设备的音量差会自动拉平 |
-| 文字 / 语音 | 输入框打字 → 电脑键盘；按住说话转文字：可接**在线接口**，也可接**本地或局域网上的 ASR 服务**（HTTP 接口，模型跑在 WSL / Windows / Docker 都可以，默认本地优先） |
-| ESP-HID 补充 | 配合 [esp-macro](https://github.com/anzye2016/esp-macro) 把 ESP32 当**真正的 USB 键鼠**：在安全桌面（UAC / 锁屏）、模态菜单等**合成输入失效**的场景下依然可以操作 |
-| 安全 | TLS 加密 + 口令认证（可选 TOTP 动态码）+ 局域网访问开关 |
-
-## 三种使用模式
-
-点击顶部模式按钮切换：
-
-- **REMOTE**：触控板遥控，无画面，纯控制（带宽极低，手机流量也够用）
-- **SCREEN**：实时桌面串流 + 叠加控制（放大到满屏时标题栏保留左右键与滚轮）
-- **GYRO**：陀螺仪激光笔 + 可自定义按键（按住画面 = 按住左键，可拖拽）
+点击顶部的 **REMOTE / SCREEN** 切换画面。点击 **LIVE** 打开操作面板，可进入 GYRO、切换主题、调整分辨率和帧率，或退出登录。
 
 ## 快速开始
+
+被控电脑需要 Windows 图形桌面、Python 和 Git。建议使用 Python 3.12。控制端无需安装应用，观看视频需要浏览器支持 WebRTC 和 H.264。
+
+**首次启动前请设置口令。** 示例配置里的 `token` 为空，留空运行会关闭登录认证，能连接服务的人就能操作电脑。
+
+在被控电脑上打开 PowerShell，执行以下命令。已有 `config.json` 时请保留原文件。
 
 ```powershell
 git clone https://github.com/anzye2016/deskbeam.git
 cd deskbeam
-copy config.example.json config.json
-start.bat
+Copy-Item config.example.json config.json
+notepad config.json
 ```
 
-`start.bat` 自动创建虚拟环境、安装依赖、生成证书、放行防火墙并启动服务（首次会请求管理员权限以创建防火墙规则）。之后用浏览器打开 `https://<主机IP>:8770` —— 首次会提示自签名证书警告，点“继续访问”即可。
+1. 把 `token` 改成独立的随机长口令，保存配置。可用 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 生成。
+2. 确认所选端口（默认 `8770`）没有被其他应用占用。启动脚本会尝试结束占用该端口的进程。
+3. 运行 `.\start.bat`，按提示授予管理员权限。脚本会建立虚拟环境、安装依赖、生成自签名证书并配置入站防火墙规则。
+4. 在同一局域网的手机上打开 `https://<电脑的局域网 IPv4 地址>:8770/`，核对证书后输入口令。可在电脑上用 `ipconfig` 查看地址。
 
-想从外网连回来，推荐用 Tailscale 等组网工具：媒体流在组网内直连，无需把服务暴露到公网。
+启动脚本创建的规则可能允许所有网络配置文件的入站连接。请将防火墙规则限制在可信网络或设备范围内，避免直接暴露到公网。需要远程访问时，可使用 Tailscale 等私有组网工具。
 
-## Ubuntu (X11)
+## 视频和网络
 
-复制项目到 Linux 机器，执行 `./start.sh` 自动建 venv、装依赖并启动：
+DeskBeam 通过 FFmpeg 的 `ddagrab` 采集桌面，依次尝试 NVIDIA NVENC、AMD AMF、Intel QSV 和软件编码 libx264。没有本地 FFmpeg 时，服务会尝试从配置的 `ffmpeg_url` 下载。离线部署可提前把支持上述功能的 Windows 构建放到 `ffmpeg\ffmpeg.exe`。
 
-```bash
-sudo apt install ffmpeg python3-venv      # 一次性系统依赖（按 GPU 补装 VAAPI 驱动）
-cd deskbeam && ./start.sh                 # 自动建 venv + 装依赖 + 启动
-```
+- 网页、控制和信令走 HTTPS / WebSocket。H.264 视频通过 WebRTC 的 RTP/UDP 传输，支持丢包重传和自动码率调整。
+- 仅转发网页端口可能只能遥控，无法观看视频。两端还需要能通过 ICE 建立媒体连接，防火墙须允许可信来源访问服务进程的 UDP 临时端口。
+- 当前版本仅支持 Windows 被控端。没有 TCP 视频回退、系统声音回传或语音识别。
 
-**需要 Xorg 会话，Wayland 不支持**（Wayland 限制全局抓屏）。同一份 `config.json`、`certgen.py` 生成证书，浏览器访问 `https://<Linux主机IP>:8770` 即可。
+## 常用配置
 
-## ESP-HID 补充（可选）
+修改 [config.json 示例](config.example.json) 中对应的字段时，请编辑本地 `config.json` 并重启服务。不要公开配置、口令和证书私钥。
 
-[esp-macro](https://github.com/anzye2016/esp-macro) 是配套项目：ESP32-S3 当 USB 键鼠，并可用继电器做开机/重启。
+| 字段 | 作用 |
+| --- | --- |
+| `port`、`lan_access` | 网页端口、是否允许局域网直接访问。关闭 LAN 前请确认有其他可用入口。 |
+| `token`、`totp_secret` | 登录口令和可选的 TOTP 动态码密钥。先设置口令，再启用动态码。 |
+| `lan_width`、`lan_height`、`wan_width`、`wan_height` | 分别设置局域网、其他网络的画面尺寸。宽高均为 0 时使用原始尺寸。 |
+| `max_fps`、`max_fps_lan` | 两种网络的目标帧率，示例均为 30。 |
+| `maxrate`、`maxrate_lan` | 编码码率上限，示例分别为 3M 和 20M。 |
+| `rtp_mtu`、`rtp_pacer_mbps` | H.264 分包载荷上限和发送节拍控制。示例为 1100 字节，节拍控制默认关闭。 |
+| `ice_servers` | 可选的 STUN/TURN 服务，直连环境可保留空列表。 |
 
-手机网页通过一个 relay 转发命令，DeskBeam 的页面也能直接用这个通道（设置里填 relay 地址与 token）。它是**真正的 USB HID 设备**，所以在安全桌面（UAC / 锁屏）、模态菜单这类"合成输入进不去"的场景下依然可以操作。
+### 可选的 ESP USB 键鼠
 
-## 免 Python 部署（exe）
+配合 [esp-macro](https://github.com/anzye2016/esp-macro) 可用 ESP32-S3 发送 USB 键鼠输入。配置 `esp_relay_url`，按需填写 `esp_token` 和 `esp_device`。仅向可信设备开放访问，登录后的浏览器会收到 ESP 连接参数。
 
-目标机器无需安装 Python。运行 `build.bat` 生成 `DeskBeam.exe`，与 `config.json`、`cert.pem`、`key.pem` 一起复制部署即可。
+## 常见问题
 
-## 操作面板
-
-点击页面左上角的 LIVE 字样打开操作面板：
-
-- 串流状态：编码方式（硬件 / 软件）与分辨率，可判断串流是否正常或降级
-- 传输方式（UDP / TCP）、声音开关（UDP 下）、本地/在线语音识别、详细统计：RTT / 解码 / 上屏 / 缓冲 / 丢帧，UDP 另显示丢包、抖动与 NACK
-- Logout 退出登录 · GYRO 切换陀螺仪 · Shutdown 关闭服务 · 主题切换
-
-## 浏览器要求
-
-串流画面用 Chrome / Edge 94+（WebCodecs）效果最佳。Firefox / Safari 会自动降级到 WebRTC 播放（约 30fps、延迟略高），遥控功能在所有浏览器可用。
-
-## 配置
-
-复制 `config.example.json` 为 `config.json` 后按需修改（端口、口令、帧率、码率、传输与声音等）。音频相关参数为 `audio_*` 系列，仅在 UDP 模式下生效；语音识别可用 `asr_local_url` 指向本地/局域网的 ASR 服务，或用 `asr_api_*` 接在线接口。TLS 证书可用 `python certgen.py` 生成。
-
-## 安全
-
-TLS 加密传输 + 口令认证（可选 TOTP 动态码），口令连续错误 5 次封锁 24 小时。`config.json` 与证书文件不入库，请妥善保管。
+- **能登录但没有画面**：确认 FFmpeg 已就绪、被控电脑有活动显示输出，检查浏览器 H.264 支持和 UDP 连通性。锁屏或 UAC 安全桌面期间，桌面采集可能暂停。
+- **画面卡顿**：先降低帧率或分辨率，再检查上传带宽和丢包。在 LIVE 面板查看实际编码器，确认是否回退到软件编码。
+- **点 Shutdown 后服务又启动了**：若通过 `deskbeam-daemon.ps1` 常驻运行，守护进程会自动拉起服务。需要持续停机时，请先停止对应的守护任务。
 
 ## 许可证
 
-MIT — 详见 [LICENSE](LICENSE)
+[MIT](LICENSE)

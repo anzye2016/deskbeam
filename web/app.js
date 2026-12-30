@@ -66,7 +66,7 @@ function _telSnapshot(){
       stall:_stallStage,fail:_failStreak,
       nego:Math.round(Math.max(0,(_mediaDeadline||0)-now)),
       ver:APPJS_VER,jb:(typeof _jbTarget==='number'?_jbTarget:null),
-      loss:(_rtp&&_rtp.loss)||0,rtt:Math.round(_rttNow||0)});
+      loss:_rtpLoss||0,rtt:Math.round(_rttNow||0)});
   }catch(_){}
 }
 setInterval(_telSnapshot,5000);
@@ -97,11 +97,14 @@ function _inTextInput(t){
   return !!(n&&n.tagName&&/^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName));
 }
 function _mkBtn(spec){
-  if(spec.espHold)return _mkEspHold(spec);      /* ESP:按住时重发 hid_key(方向键/空格) */
-  if(spec.espRepeat)return _mkEspRepeat(spec);  /* ESP:按住时重发任意动作(滚动/退格) */
-  if(spec.espBtnHold)return _mkEspBtnHold(spec);/* ESP:鼠标键按下锁存(hold:1/2) */
   var b=document.createElement('button');b.className='k';b.textContent=spec.t;
-  if(spec.m==='hold'){_bindHoldEl(b,spec.d,spec.u,spec.nc||false,spec.nr);}
+  if(spec.espHold||spec.espRepeat){
+    _espGuard(b,spec.espHold?function(){_espHid(spec.key);}:spec.fire,null,80);
+  }else if(spec.espBtnHold){
+    var down=false;
+    _espGuard(b,function(){down=true;_espBtnHold(spec.espBtnHold,true);},
+      function(){if(down){down=false;_espBtnHold(spec.espBtnHold,false);}},0);
+  }else if(spec.m==='hold'){_bindHoldEl(b,spec.d,spec.u,spec.nc||false,spec.nr);}
   else if(spec.fn){_tapEl(b,spec.fn);}
   else{_tapEl(b,function(){sendCmd({type:spec.c});});}
   return b;
@@ -256,13 +259,10 @@ function _teardownRtp(){
   }
   if(_pc){try{_pc.close();}catch(_){}_pc=null;}
 }
-/* RTP 模式没有自建帧序号,延迟/丢帧只能看浏览器自己的接收统计。每 2s 采一次
-   pc.getStats(),取 inbound-rtp(video) 的累计量换算成:丢包率、抖动缓冲平均延迟、
-   解码丢帧、卡顿次数、NACK 次数。 */
+/* 每 2s 采集视频统计，供丢包遥测和抖动缓冲调节使用。 */
 function _startRtpStats(pc){
-  if(_rtpStatTimer){clearInterval(_rtpStatTimer);_rtpStatTimer=null;}
-  _rtp={loss:0,jb:0,dropped:0,freeze:0,nack:0,rx:0};
-  var _brPrev=null;
+  clearInterval(_rtpStatTimer);
+  _rtpLoss=0;
   var tick=function(){
     if(!_rtpMode||_pc!==pc)return;
     pc.getStats().then(function(rep){
@@ -273,22 +273,7 @@ function _startRtpStats(pc){
       });
       if(!s)return;
       var lost=s.packetsLost||0,recv=s.packetsReceived||0,tot=lost+recv;
-      var jbd=s.jitterBufferDelay,jbe=s.jitterBufferEmittedCount;
-      var rx=0;
-      if(s.bytesReceived!=null){
-        if(_brPrev!=null&&s.bytesReceived>=_brPrev)rx=(s.bytesReceived-_brPrev)/2/1024;
-        _brPrev=s.bytesReceived;
-      }
-      _rtp={
-        loss:tot>0?lost*100/tot:0,
-        jb:(jbd!=null&&jbe>0)?(jbd/jbe)*1000:0,
-        dropped:s.framesDropped||0,
-        freeze:s.freezeCount||0,
-        nack:s.nackCount||0,
-        rx:rx,
-        jit:(s.jitter||0)*1000,
-        jbt:_jbTarget
-      };
+      _rtpLoss=tot>0?lost*100/tot:0;
       _jbAuto(s);
     }).catch(function(){});
   };
@@ -369,33 +354,26 @@ function _openPanel(){
   b.appendChild(st);
   var row=document.createElement('div');row.style.cssText='display:flex;gap:8px';
   b.appendChild(row);
-  var l=document.createElement('button');l.textContent='Logout';
-  l.style.cssText='flex:1;height:36px;border:1px solid var(--blue);background:var(--surface);color:var(--blue);font-family:inherit;font-size:12px;cursor:pointer';
-  l.onclick=function(){d.remove();location.href=_BASE+'/logout'};
-  row.appendChild(l);
-  var s=document.createElement('button');s.textContent='Shutdown';
-  s.style.cssText='flex:1;height:36px;border:1px solid var(--accent);background:var(--surface);color:var(--accent);font-family:inherit;font-size:12px;cursor:pointer';
-  s.onclick=function(){d.remove();location.href=_BASE+'/shutdown'};
-  row.appendChild(s);
+  function panelButton(label,color,border){
+    var el=document.createElement('button');
+    el.textContent=label;
+    el.style.cssText='flex:1;height:36px;border:1px solid var(--'+(border||'border')+');background:var(--surface);color:var(--'+(color||'dim')+');font-family:inherit;font-size:12px;cursor:pointer';
+    return el;
+  }
+  function action(parent,el,run){
+    el.onclick=function(){d.remove();run();};
+    parent.appendChild(el);
+  }
+  action(row,panelButton('Logout','blue','blue'),function(){location.href=_BASE+'/logout';});
+  action(row,panelButton('Shutdown','accent','accent'),function(){location.href=_BASE+'/shutdown';});
   var rowG=document.createElement('div');rowG.style.cssText='display:flex;gap:8px';
   b.appendChild(rowG);
-  var g=document.createElement('button');g.textContent='GYRO';
-  g.style.cssText='flex:1;height:36px;border:1px solid var(--border);background:var(--surface);color:'+(_gm?'var(--green)':'var(--dim)')+';font-family:inherit;font-size:12px;cursor:pointer';
-  g.onclick=function(){d.remove();_gyToggle();};
-  rowG.appendChild(g);
-  var th=document.createElement('button');
-  /* 显示**当前模式**(与 本地ASR 按钮一致):暗色就显示 DARK,亮色显示 LIGHT。
-   原来是显示"点了会变成什么"(暗色时显示 LIGHT),容易看反。 */
-th.textContent=document.documentElement.classList.contains('dark')?'DARK':'LIGHT';
-  th.style.cssText='flex:1;height:36px;border:1px solid var(--border);background:var(--surface);color:var(--dim);font-family:inherit;font-size:12px;cursor:pointer';
-  th.onclick=function(){d.remove();_toggleTheme()};
-  rowG.appendChild(th);
+  action(rowG,panelButton('GYRO',_gm?'green':'dim'),_gyToggle);
+  action(rowG,panelButton(document.documentElement.classList.contains('dark')?'DARK':'LIGHT'),_toggleTheme);
   /* LAN 访问开关：改的是服务端运行期开关（并写回 config.json，重启后保持）。
      关闭后来自 RFC1918 的连接一律 403，已连着的局域网会话会被立刻断开——若
      本机正在走局域网，关它会连自己一起断。 */
-  var la=document.createElement('button');
-  la.style.cssText='flex:1;height:36px;border:1px solid var(--border);background:var(--surface);color:var(--dim);font-family:inherit;font-size:12px;cursor:pointer';
-  la.textContent='LAN ...';la.disabled=true;
+  var la=panelButton('LAN ...');la.disabled=true;
   var _laOn=null;
   function _laPaint(t){
     _laOn=(t==='on');
@@ -431,10 +409,9 @@ th.textContent=document.documentElement.classList.contains('dark')?'DARK':'LIGHT
   var RES_OPTS=[['原始',0,0],['720P',1280,720],['1080P',1920,1080],['2K',2560,1440]];
   var _curWH='',_curFps='',_resBusy=false,_rows=[];
   var _inpSt='width:56px;flex:none;height:30px;border:1px solid var(--border);background:var(--surface);color:var(--dim);font-family:inherit;font-size:12px;text-align:center;padding:0 4px;box-sizing:border-box';
-  var resBtn=document.createElement('button');
-  resBtn.textContent='-- ▾';
+  var resBtn=panelButton('-- ▾');
   resBtn.title='分辨率 / 帧率（改完服务会重启一次）';
-  resBtn.style.cssText='flex:1;height:36px;border:1px solid var(--border);background:var(--surface);color:var(--dim);font-family:inherit;font-size:12px;cursor:pointer;text-align:center';
+  resBtn.style.textAlign='center';
   var resPop=document.createElement('div');
   resPop.style.cssText='display:none;flex-direction:column;gap:6px;margin-top:6px';
   /* 帧率只要一个输入框（面板顶部）：有了"点行才应用"这个明确提交点，
@@ -703,7 +680,7 @@ var _rtpMode=false,_rtpTimer=null;
    进出 GYRO 靠 _attachStream 把它改挂到另一个 <video>,而不是重新协商。 */
 var _avStream=null;
 /* 只在后台做 RTP 抖动缓冲调参：每 2s 采一次 pc.getStats()，不再对外显示。 */
-var _rtp={loss:0,jb:0,dropped:0,freeze:0,nack:0,rx:0},_rtpStatTimer=null;
+var _rtpLoss=0,_rtpStatTimer=null;
 function _rtpRecv(m){
   /* 过期 offer 守卫:服务端处理 set_mode{format:'rtp'} 时有一段"等 TCP sender
      让位"(最长 2s)再冷启动,期间用户完全可能已经切回 TCP/退出 SCREEN。那条
@@ -2224,13 +2201,6 @@ function _espGuard(b, fire, stopFn, repeatMs){
   b.addEventListener('pointerleave',ab);
 }
 
-function _mkEspHold(spec){
-  var b=document.createElement('button');
-  b.className='k'; b.textContent=spec.t;
-  _espGuard(b, function(){_espHid(spec.key);}, null, 80);
-  return b;
-}
-
 /* Drag 开关(普通页与 ESP 页共用) */
 function _dragToggle(){
   var b=this;
@@ -2292,14 +2262,6 @@ function _bindSpaceHold(el){
   _gHoldUp.push({el:el,up:stop});
 }
 
-/* ── ESP 按住类:重复型 与 鼠标锁存型 ──────────────────────────────────── */
-function _mkEspRepeat(spec){
-  var b=document.createElement('button');
-  b.className='k'; b.textContent=spec.t;
-  _espGuard(b, spec.fire, null, 80);
-  return b;
-}
-
 /* ESP 鼠标键的"按住":按下发 hold:1(固件锁存),松开发 hold:2。
    **这是固件里的持久状态** —— 客户端消失就没人释放,所以必须配合兜底:
    pagehide / 页面隐藏 / 切页 / 重排 时统一 _espReleaseHolds()。 */
@@ -2317,16 +2279,6 @@ function _espReleaseHolds(){
   if(!_espHeldMask)return;
   _espHeldMask=0;
   try{_espMouse({btn:0,hold:2});}catch(_){}
-}
-function _mkEspBtnHold(spec){
-  var b=document.createElement('button');
-  b.className='k'; b.textContent=spec.t;
-  var _down=false;
-  _espGuard(b,
-    function(){ _down=true; _espBtnHold(spec.espBtnHold,true); },
-    function(){ if(_down){_down=false; _espBtnHold(spec.espBtnHold,false);} },
-    0);
-  return b;
 }
 
 /* 兜底:页面被隐藏/卸载时把 ESP 的锁存放掉。

@@ -1156,7 +1156,7 @@ def _rtp_sync_pacer(sess):
     用户想要的倍数再套到当前档上。本机 rtp_pacer_mbps=40、maxrate_lan=20M →
     倍数 2x → tier0=40M / tier1=24M / tier2=12M。rtp_pacer_mbps<=0 表示不启用
     pacer(不装也不改)。"""
-    if sess.rtp is None:
+    if sess.pipeline.rtp is None:
         return
     try:
         base_mbps = float(_cfg.get("rtp_pacer_mbps", 0) or 0)
@@ -1174,18 +1174,24 @@ def _rtp_sync_pacer(sess):
     if cur_bps <= 0:
         return
     ratio = (base_mbps * 1_000_000) / base_bps
-    sess.rtp.set_pacer_bps(int(cur_bps * ratio))
+    sess.pipeline.rtp.set_pacer_bps(int(cur_bps * ratio))
 
 
 class _MediaPipeline:
     """RTSP/UDP 会话的唯一媒体管线 owner（RTP transport + 可热替换的 GPUStreamer）。"""
 
-    __slots__ = ("rtp", "rtp_ref", "last_restart_at")
+    __slots__ = ("rtp", "rtp_ref", "last_restart_at", "keyframe")
 
     def __init__(self):
         self.rtp = None
         self.rtp_ref = None
         self.last_restart_at = 0.0
+        self.keyframe = None
+
+    def set_transport(self, transport, keyframe=None):
+        if self.keyframe is not None:
+            self.keyframe.set()  # wake the old PLI waiter to check transport identity
+        self.rtp, self.keyframe = transport, keyframe
 
     def streamer(self):
         if self.rtp_ref and self.rtp_ref[0] is not None:
@@ -1197,7 +1203,11 @@ class _MediaPipeline:
 
     async def stop(self):
         """关掉 RTP 传输和它的 GPUStreamer，并清空所有引用。"""
-        ref = self.rtp_ref
+        # Detach both before yielding: a missing source on a live transport
+        # tells the capture watchdog to restart it.
+        transport = self.rtp
+        self.set_transport(None)
+        ref, self.rtp_ref = self.rtp_ref, None
         if ref and ref[0] is not None:
             st = ref[0]
             ref[0] = None
@@ -1205,13 +1215,11 @@ class _MediaPipeline:
                 await asyncio.get_running_loop().run_in_executor(executor, st.close)
             except Exception:
                 traceback.print_exc()
-        if self.rtp:
+        if transport:
             try:
-                await self.rtp.close()
+                await transport.close()
             except Exception:
                 traceback.print_exc()
-        self.rtp = None
-        self.rtp_ref = None
 
 
 def _push_state(sess, state, why=""):
@@ -1221,14 +1229,19 @@ def _push_state(sess, state, why=""):
     丢一条就永久不一致，于是又要"刷新才好"。下发状态后客户端可以**镜像**：
     收到就和自己的比对，不一致就以服务端为准重绘。
     """
-    try:
-        ws = getattr(sess, "ws", None)
-        if ws is None:
-            return
-        payload = json.dumps({"type": "state", "state": state, "why": why})
-        asyncio.ensure_future(ws.send(payload))
-    except Exception as _e:
-        _swallow("push_state", _e)
+    ws = getattr(sess, "ws", None)
+    if ws is None:
+        return
+
+    async def send():
+        try:
+            await ws.send(json.dumps({"type": "state", "state": state, "why": why}))
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        except Exception as exc:
+            _swallow("push_state", exc)
+
+    asyncio.create_task(send())
 
 
 def _goto(sess, new, why=""):
@@ -1267,8 +1280,6 @@ class _VideoSession:
     """Per-connection video-channel state shared by the sender pipelines."""
 
     def __init__(self, websocket, lan, fps, gop, cq, preset, maxrate, bufsize, ice_servers):
-        # 媒体管线的唯一 owner。必须在下面任何 `self.rtp = ...` 之前建好
-        # （那些赋值走下面的 property 代理）。
         self.pipeline = _MediaPipeline()
         self.ws = websocket
         self.sid = None
@@ -1285,12 +1296,8 @@ class _VideoSession:
         # 派生属性（见下面的 property），不再单独存 —— 以前这几个布尔必须人工保持
         # 一致，任何一处过期就会级联出"提示卡死 / 采集不重启"。
         self.state = "IDLE"
-        self.rtp = None
-        # secure_paused / no_signal 现在都是 self.state 的派生属性（见下）。
-        self.rtp_ref = None
         # RTP: 对端 PLI/FIR 请求关键帧的事件 + 重建编码器的串行锁(码率与关键帧
         # 两条路径都可能重建编码器,必须互斥,否则会并发起两个 ffmpeg)。
-        self.rtp_keyframe = None
         self.rtp_lock = asyncio.Lock()
         self.nw = 0
         self.nh = 0
@@ -1316,31 +1323,6 @@ class _VideoSession:
     @property
     def no_signal(self):
         return self.state == "NO_SIGNAL"
-
-    # ── 媒体管线字段代理：真实状态在 self.pipeline 里，调用点不用改 ──
-    @property
-    def rtp(self):
-        return self.pipeline.rtp
-
-    @rtp.setter
-    def rtp(self, v):
-        self.pipeline.rtp = v
-
-    @property
-    def rtp_ref(self):
-        return self.pipeline.rtp_ref
-
-    @rtp_ref.setter
-    def rtp_ref(self, v):
-        self.pipeline.rtp_ref = v
-
-    @property
-    def _last_restart_at(self):
-        return self.pipeline.last_restart_at
-
-    @_last_restart_at.setter
-    def _last_restart_at(self, v):
-        self.pipeline.last_restart_at = v
 
     def rtp_params(self):
         """Encoder parameters for the RTP/UDP path. Congestion is handled by
@@ -1386,8 +1368,8 @@ async def _rtp_start_streamer(sess):
 
 async def _start_rtp(sess):
     """Build the GPUStreamer + RTPVideoTransport for the UDP path and push the
-    screen_config + offer to the client. Stores the transport on sess.rtp and
-    the (swappable) streamer ref on sess.rtp_ref; returns None if capture
+    screen_config + offer to the client. Stores the transport on sess.pipeline.rtp and
+    the (swappable) streamer ref on sess.pipeline.rtp_ref; returns None if capture
     could not be started."""
     # 与 _rtp_restart_streamer 串行(它的 docstring 就写着由 rtp_lock 串行化),
     # 否则 set_mode 的冷启动会和 bitrate/keyframe 循环触发的重建并发抢 NVENC/DXGI。
@@ -1396,8 +1378,8 @@ async def _start_rtp(sess):
         if streamer is not None:
             # 从这里到 transport 建好之间任何异常都会让 streamer 变成孤儿，
             # 而孤儿握着 ddagrab 会让**之后所有**采集都失败。先把引用挂到
-            # sess.rtp_ref 上，外层清理路径才有机会关掉它。
-            sess.rtp_ref = [streamer]
+            # sess.pipeline.rtp_ref 上，外层清理路径才有机会关掉它。
+            sess.pipeline.rtp_ref = [streamer]
     if streamer is None:
         # 采集建立不起来(**没有活动的显示输出**,或者 DXGI 打开失败):
         # 告诉客户端,别让它对着一个空白页无限重试还以为是网络问题。
@@ -1416,8 +1398,7 @@ async def _start_rtp(sess):
         except Exception as e:
             _swallow("rtp_send", e)
 
-    if sess.rtp_keyframe is None:
-        sess.rtp_keyframe = asyncio.Event()
+    keyframe = asyncio.Event()
 
     # 发送端 pacer(可选,config rtp_pacer_mbps):平滑一帧 ~90+ 包的突发。
     # 必须高于编码器实际产出速率,否则会饿死发送端并增加延迟;故默认 0=关闭,
@@ -1430,7 +1411,7 @@ async def _start_rtp(sess):
 
     try:
         transport = RTPVideoTransport(_rtp_send, ref, streamer.fps, sess.ice_servers,
-                                      on_keyframe=sess.rtp_keyframe.set,
+                                      on_keyframe=keyframe.set,
                                       pacer_bps=pacer_bps)
         offer = await transport.create_offer()
     except Exception:
@@ -1441,9 +1422,9 @@ async def _start_rtp(sess):
             _swallow("streamer_close", e)
         raise
     # 只有 offer 真正建好后再挂到 sess:期间 sess.rtp_pending 让 TCP sender 保持空闲,
-    # 失败时 sess.rtp 仍为 None,不会把 _gpu_sender 永久挡在门外。
-    sess.rtp_ref = ref
-    sess.rtp = transport
+    # 失败时 sess.pipeline.rtp 仍为 None,不会把 _gpu_sender 永久挡在门外。
+    sess.pipeline.rtp_ref = ref
+    sess.pipeline.set_transport(transport, keyframe)
     _gpu_dbg(f"RTP offer sent ({len(offer.sdp)} bytes)")
     await sess.ws.send(json.dumps({
         "type": "screen_config",
@@ -1465,34 +1446,41 @@ async def _start_rtp(sess):
 
 async def _rtp_restart_streamer(sess, force=False):
     """Rebuild the RTP streamer at the current bitrate tier and swap it into
-    the live transport (the track reads sess.rtp_ref[0] each recv). Serialised
+    the live transport (the track reads sess.pipeline.rtp_ref[0] each recv). Serialised
     by sess.rtp_lock: the bitrate loop and the keyframe loop both call this."""
-    ref = getattr(sess, "rtp_ref", None)
-    if not sess.rtp or not ref:
+    ref = sess.pipeline.rtp_ref
+    if not sess.pipeline.rtp or not ref:
         return
     # 档位已经变了(sess._bitrate_tier 由调用方先更新),把 pacer 目标对齐过去。
     _rtp_sync_pacer(sess)
     loop = asyncio.get_running_loop()
-    if not force and (time.monotonic() - getattr(sess, "_last_restart_at", 0.0)) < _RTP_RESTART_COALESCE:
+    if not force and (time.monotonic() - sess.pipeline.last_restart_at) < _RTP_RESTART_COALESCE:
         _gpu_dbg("RTP restart skipped (coalesced within %.1fs)" % _RTP_RESTART_COALESCE)
         return
     async with sess.rtp_lock:
+        if sess.pipeline.rtp_ref is not ref:
+            return
         # **先关旧的、再建新的**：ddagrab(桌面复制)同一时间只允许一个占用者。
         # 原来先建新的、失败就直接 return，旧的永远不关 —— 于是新 streamer 必然
         # "Device or resource busy"，每次重试再留一个孤儿，最后全员失败、只能重启
         # 服务(实测 4 个孤儿把自己锁死)。
-        old = ref[0]
+        old, ref[0] = ref[0], None
         if old is not None:
             try:
                 # close() 里 wait(timeout=3) 会阻塞事件循环,最坏让**所有会话**卡 3 秒
                 await loop.run_in_executor(executor, old.close)
             except Exception:
                 traceback.print_exc()
-        ref[0] = None
-        sess._last_restart_at = time.monotonic()
+        if sess.pipeline.rtp_ref is not ref:
+            return
+        sess.pipeline.last_restart_at = time.monotonic()
         new_s = await _rtp_start_streamer(sess)
         if new_s is None:
             _gpu_dbg("RTP restart: new streamer failed (ddagrab busy?) -> old already closed")
+            return
+        if sess.pipeline.rtp_ref is not ref:
+            # stop() detached this pipeline while capture was starting.
+            await loop.run_in_executor(executor, new_s.close)
             return
         ref[0] = new_s
         _gpu_dbg(f"RTP restart streamer (tier {sess._bitrate_tier})")
@@ -1514,7 +1502,7 @@ async def _rtp_keyframe_loop(sess, transport):
     request_keyframe(RTCP PLI 是唯一途径)。重建编码器强制出 IDR 需要
     ~0.5-2s 且有帧空窗,必须限流并按 GOP 长度判断是否值得做:不限流会变成
     "PLI→重启→IDR 突发→更多丢包"的风暴;GOP 短时等自然 IDR 反而更快。"""
-    ev = sess.rtp_keyframe
+    ev = sess.pipeline.keyframe
     if ev is None:
         return
     gop_s = (sess.gop / max(1, sess.fps)) if sess.fps else 99.0
@@ -1528,11 +1516,10 @@ async def _rtp_keyframe_loop(sess, transport):
               f"{gop_s:.2f}s < {_RTP_KEY_MIN_GOP_S:.1f}s; gop={sess.gop} fps={sess.fps})")
     skipped = 0
     last_skip_log = 0.0
-    while sess.running and sess.rtp is transport:
-        try:
-            await asyncio.wait_for(ev.wait(), timeout=1.0)
-        except asyncio.TimeoutError:
-            continue
+    while sess.running and sess.pipeline.rtp is transport:
+        await ev.wait()
+        if not sess.running or sess.pipeline.rtp is not transport:
+            return
         ev.clear()
         if not force:
             skipped += 1
@@ -1547,7 +1534,7 @@ async def _rtp_keyframe_loop(sess, transport):
             await asyncio.sleep(_RTP_KEY_COOLDOWN - (now - last))
             ev.clear()  # 合并等待期间到达的新请求
         last = time.monotonic()
-        if sess.rtp is None:
+        if not sess.running or sess.pipeline.rtp is not transport:
             break
         if getattr(sess, "secure_paused", False):
             # 安全桌面期间重建必然失败（ddagrab 被拒），而失败会把 rtp_ref
@@ -1619,18 +1606,20 @@ def session_health(sess):
     return h
 
 
-async def _rtp_capture_loop(sess):
+async def _rtp_capture_loop(sess, transport):
     backoff = _RTP_CAP_INTERVAL
-    while sess.running and sess.rtp:
+    while sess.running and sess.pipeline.rtp is transport:
         await asyncio.sleep(backoff)
-        if not sess.rtp:
+        if not sess.running or sess.pipeline.rtp is not transport:
             return
         if getattr(sess, "secure_paused", False):
             # 安全桌面:重启用不了,别连着试
             backoff = _RTP_CAP_INTERVAL
             continue
-        ref = getattr(sess, "rtp_ref", None)
+        ref = sess.pipeline.rtp_ref
         if ref is None or ref[0] is None:
+            if sess.rtp_lock.locked():
+                continue  # A rebuild temporarily owns the source.
             # **重启失败会把 rtp_ref 清空** —— 这里原来直接 continue，于是循环
             # 永远空转，再也建不起传输，只能等客户端重连（实测 UAC：重启撞在
             # 安全桌面还没关的 1 秒窗口里失败 → 之后 15 秒无画面 → 客户端兜底）。
@@ -1639,6 +1628,7 @@ async def _rtp_capture_loop(sess):
                 _gpu_dbg("rtp capture: rtp_ref is None -> start_rtp again")
                 _t = await _start_rtp(sess)
                 if _t is not None:
+                    transport = _t
                     backoff = _RTP_CAP_INTERVAL
                     _gpu_dbg("rtp capture: start_rtp recovered")
                     try:
@@ -1688,7 +1678,7 @@ async def _rtp_wait_capture(sess, websocket):
     while sess.running:
         await asyncio.sleep(backoff)
         backoff = min(8.0, backoff * 2)
-        if sess.rtp:                        # 客户端自己已经恢复成功,别重复起
+        if sess.pipeline.rtp:                        # 客户端自己已经恢复成功,别重复起
             return
         if not sess.streaming:
             # 已经切走(REMOTE 模式)或用户关了画面:别再试。
@@ -1748,8 +1738,8 @@ def _wake_display():
 async def _close_rtp(sess):
     """关掉 RTP 传输**和它的 GPUStreamer**。
 
-    只 `sess.rtp.close()` 是不够的：transport 只是音视频轨，真正持有 ffmpeg
-    （ddagrab / NVENC）的是 `sess.rtp_ref[0]`。漏关就会在每次"关视频 / 切 GYRO /
+    只 `sess.pipeline.rtp.close()` 是不够的：transport 只是音视频轨，真正持有 ffmpeg
+    （ddagrab / NVENC）的是 `sess.pipeline.rtp_ref[0]`。漏关就会在每次"关视频 / 切 GYRO /
     切回 SCREEN"后留下一个空转的 streamer（实测 3 个、各 25 Mbps、dropped≈produced、
     队列 16 满），几个之后 ddagrab 被占满，新的采集全部失败 —— 现象就是切来切去
     最后没画面。
@@ -1775,9 +1765,11 @@ async def _rtp_bitrate_loop(sess, transport):
     # 时跟着抬,回档不会被永久锁死;窗口取的仍是"最低",所以基线不会被当前的排队
     # 抬高 —— 升档判据的严格程度不变。
     rtt_win = deque(maxlen=30)
-    while sess.running and sess.rtp is transport and sess.streaming:
+    while sess.running and sess.pipeline.rtp is transport and sess.streaming:
         try:
-            report = await sess.rtp._pc.getStats()
+            report = await transport._pc.getStats()
+            if sess.pipeline.rtp is not transport or not sess.streaming or not sess.running:
+                return
             lost = sent = None
             rtt = None
             loss_val = None
@@ -1791,7 +1783,7 @@ async def _rtp_bitrate_loop(sess, transport):
                 elif s.type == "outbound-rtp":
                     sent = getattr(s, "packetsSent", None)
 
-            escalated = False
+            previous_tier = sess._bitrate_tier
 
             # ── 升档信号一:RTT 超滑动窗口最低基线(=排队量),阈值对齐 TCP 档 _bitrateAdapt ──
             if rtt is not None:
@@ -1808,10 +1800,8 @@ async def _rtp_bitrate_loop(sess, transport):
                     sess._bitrate_tier = min(2, sess._bitrate_tier + step)
                     rtt_bad = 0
                     clean = 0
-                    escalated = True
                     print(f"  RTP bitrate escalate: tier {sess._bitrate_tier} "
                           f"(rtt {rtt:.0f}ms, base {rtt_base:.0f}ms, over {over:.0f}ms)")
-                    await _rtp_restart_streamer(sess)
 
             # ── 升档信号二:丢包(原有判据,阈值不变) ──
             if lost is not None and sent is not None and sent > prev_sent:
@@ -1839,15 +1829,12 @@ async def _rtp_bitrate_loop(sess, transport):
                         if bad >= 3 and sess._bitrate_tier < 2:
                             sess._bitrate_tier += 1
                             bad = 0
-                            escalated = True
                             print(f"  RTP bitrate escalate: tier {sess._bitrate_tier} (loss {loss_val:.1%})")
-                            await _rtp_restart_streamer(sess)
                     elif loss_val < 0.01:
                         bad = 0
 
-            # ── 回档:两信号都干净才降。RTT 回到基线 <30ms 且丢包 <4% 才累计;
-            #    中间地带(丢 1~4% 或 RTT 超基线 30~80ms)不累计不清零,任一明确恶化即清零。 ──
-            if not escalated:
+            # 本轮未升档时才判断回档。
+            if sess._bitrate_tier == previous_tier:
                 congested = ((loss_val is not None and loss_val >= 0.04) or
                              (rtt is not None and rtt_base is not None and rtt - rtt_base > 80))
                 if congested:
@@ -1858,7 +1845,9 @@ async def _rtp_bitrate_loop(sess, transport):
                     sess._bitrate_tier -= 1
                     clean = 0
                     print(f"  RTP bitrate recover: tier {sess._bitrate_tier}")
-                    await _rtp_restart_streamer(sess)
+            # RTT 和丢包可能同时触发升档，直接按最终档位重建一次。
+            if sess._bitrate_tier != previous_tier:
+                await _rtp_restart_streamer(sess)
         except Exception as e:
             print(f"  RTP stats error: {e!r}")
         await asyncio.sleep(2.0)
@@ -1882,7 +1871,7 @@ async def _secure_watch(sess):
         # 探针必须在**所有传输路径**下都跑。安全桌面(UAC 同意框 / 锁屏 /
         # Ctrl+Alt+Del)会让每一条路径都拿不到画面:RTP 走的是同一个 DXGI
         # 桌面复制,切桌面时同样 ACCESS_LOST。客户端也都需要那句说明。
-        # 原条件里带了 `not sess.rtp and not sess.rtp_pending`,
+        # 原条件里带了 `not sess.pipeline.rtp and not sess.rtp_pending`,
         # 于是 UDP 模式下切到安全桌面时客户端收不到 screen_paused,
         # 画面只是莫名冻住 —— 而手机远程恰恰常用 UDP。
         # **无条件**采样:原来这行是 `if sess.streaming:`，一旦流停(REMOTE 切换、
@@ -2000,14 +1989,14 @@ async def ws_handler(websocket):
                 else:
                     _spawn(_rtp_bitrate_loop(sess, transport))
                     _spawn(_rtp_keyframe_loop(sess, transport))
-                    _spawn(_rtp_capture_loop(sess))
+                    _spawn(_rtp_capture_loop(sess, transport))
             elif cmd == "rtp_answer":
-                if sess.rtp:
-                    await sess.rtp.handle_answer(msg["sdp"], msg.get("sdp_type", "answer"))
-                    _gpu_dbg(f"rtp_answer handled, ICE={sess.rtp._pc.iceConnectionState}")
+                if sess.pipeline.rtp:
+                    await sess.pipeline.rtp.handle_answer(msg["sdp"], msg.get("sdp_type", "answer"))
+                    _gpu_dbg(f"rtp_answer handled, ICE={sess.pipeline.rtp._pc.iceConnectionState}")
             elif cmd == "rtp_ice":
-                if sess.rtp:
-                    await sess.rtp.add_ice(msg["candidate"])
+                if sess.pipeline.rtp:
+                    await sess.pipeline.rtp.add_ice(msg["candidate"])
             elif cmd == "client_log":
                 try:
                     _gpu_dbg(f"client[{ip}]: {msg.get('ev', '')} {msg.get('d', '')}")
@@ -2028,7 +2017,7 @@ async def ws_handler(websocket):
             print(f"  release held error: {_e}")
         _goto(sess, "CLOSED", "disconnect")
         watch_task.cancel()
-        if sess.rtp or getattr(sess, "rtp_ref", None):
+        if sess.pipeline.rtp or sess.pipeline.rtp_ref:
             asyncio.ensure_future(_close_rtp(sess))
         print(f"WS disconnected: {websocket.remote_address}")
 

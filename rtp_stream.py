@@ -11,12 +11,12 @@ over the existing /ws WebSocket; only the encoded H.264 travels over RTP/UDP.
 """
 
 import asyncio
-import fractions
 import json
 import time
 
 import av
 from aiortc import MediaStreamTrack, RTCPeerConnection, RTCSessionDescription, RTCRtpCodecCapability
+from aiortc.mediastreams import VIDEO_CLOCK_RATE, VIDEO_TIME_BASE
 
 
 def apply_packet_mtu(mtu=0):
@@ -47,6 +47,14 @@ def apply_packet_mtu(mtu=0):
         return 0
 
 
+def _ensure_send_history():
+    # aiortc indexes both storage and NACK lookup by sequence % history.
+    # At ~2,200 packets/s, 128 packets cover only 58 ms including IDR bursts.
+    from aiortc import rtcrtpsender
+    if getattr(rtcrtpsender, "RTP_HISTORY_SIZE", 512) < 512:
+        rtcrtpsender.RTP_HISTORY_SIZE = 512
+
+
 class _Pacer:
     """Virtual-clock token bucket to smooth RTP micro-bursts (one frame is
     packetized into ~90+ packets which aiortc emits in one tight loop).
@@ -63,7 +71,7 @@ class _Pacer:
     output rate — hence opt-in (config rtp_pacer_mbps, 0 = off)."""
 
     def __init__(self, bps, burst_s=0.02):
-        self.per_byte = 1.0 / max(1.0, float(bps) / 8.0)
+        self.set_bps(bps)
         self.burst_s = burst_s
         self.due = None
 
@@ -72,7 +80,7 @@ class _Pacer:
         降档时不会把已经在途的包倒扣,只是后续包按新速率计入。"""
         self.per_byte = 1.0 / max(1.0, float(bps) / 8.0)
 
-    async def wait(self, nbytes):
+    def delay(self, nbytes):
         now = time.monotonic()
         if self.due is None:
             self.due = now
@@ -80,9 +88,7 @@ class _Pacer:
             # 空闲后重新开始:积攒的额度最多只到 burst_s,不无限累积成突发
             self.due = now - self.burst_s
         self.due += nbytes * self.per_byte
-        delay = self.due - time.monotonic()
-        if delay > 0.002:          # 低于计时器精度就别白睡
-            await asyncio.sleep(delay)
+        return self.due - now
 
 
 class NVENCStreamTrack(MediaStreamTrack):
@@ -122,7 +128,7 @@ class NVENCStreamTrack(MediaStreamTrack):
             pass
 
     async def recv(self):
-        # 不自行限速:GPUStreamer.read() 会阻塞直到下一帧编码出来(ffmpeg 的采集
+        # 不自行限速:read_async() 会等到下一帧编码出来(ffmpeg 的采集
         # 节拍本身就是限速器)。按 1/fps 主动 sleep 会让消费速率恒等于生产速率,
         # 一旦生产端出现突发(编码卡顿后追帧)造成队列积压,就再也排不掉 —— 实测
         # 后帧在队列里滞留 ~160ms 均值 / ~280ms 峰值且永不下降;读到就发可在下一
@@ -134,7 +140,7 @@ class NVENCStreamTrack(MediaStreamTrack):
             if s is None:
                 await asyncio.sleep(0.05)
                 continue
-            item = await asyncio.to_thread(s.read, 0.5)
+            item = await s.read_async()
             if item is None:
                 continue
             is_idr, data = item
@@ -142,13 +148,38 @@ class NVENCStreamTrack(MediaStreamTrack):
             now = time.monotonic()
             if self._t0 is None:
                 self._t0 = now
-            pts = int((now - self._t0) * 90000)
+            pts = int((now - self._t0) * VIDEO_CLOCK_RATE)
             if pts <= self._last_pts:
                 pts = self._last_pts + 1     # 严格单调:同一毫秒内连出两帧也不重复
             self._last_pts = pts
             packet.pts = pts
-            packet.time_base = fractions.Fraction(1, 90000)
+            packet.time_base = VIDEO_TIME_BASE
             return packet
+
+
+async def _finish_udp_close(pc):
+    """Recover a missing connection_lost on Windows Proactor UDP shutdown."""
+    previous = set()
+    while True:
+        closing = set()
+        for sender in pc.getSenders():
+            ice = sender.transport.transport
+            connection = getattr(ice, "_connection", None)
+            for protocol in getattr(connection, "_protocols", ()):
+                udp = protocol.transport
+                if not isinstance(udp, asyncio.DatagramTransport) or not udp.is_closing():
+                    continue
+                closing.add(udp)
+                if udp not in previous:
+                    continue
+                # close() with a pending send can leave IOCP's write callback
+                # returning early. abort() schedules the missing connection_lost.
+                sock = udp.get_extra_info("socket")
+                if sock is not None and sock.fileno() >= 0:
+                    udp.abort()
+                    print("  RTP: released stalled closing ICE datagram socket")
+        previous = closing
+        await asyncio.sleep(0.25)
 
 
 class RTPVideoTransport:
@@ -169,6 +200,7 @@ class RTPVideoTransport:
         # 只需 host 候选,不需要 STUN。
         servers = [RTCIceServer(urls=s["urls"], username=s.get("username", ""), credential=s.get("credential", ""))
                    for s in (ice_servers or [])]
+        _ensure_send_history()
         self._pc = RTCPeerConnection(RTCConfiguration(iceServers=servers))
         self._track = NVENCStreamTrack(streamer_ref, fps)
         self._pc.addTrack(self._track)
@@ -177,7 +209,7 @@ class RTPVideoTransport:
             if transceiver.kind == "video":
                 try:
                     h264 = RTCRtpCodecCapability(
-                        mimeType="video/H264", clockRate=90000,
+                        mimeType="video/H264", clockRate=VIDEO_CLOCK_RATE,
                         parameters={"level-asymmetry-allowed": "1",
                                     "packetization-mode": "1",
                                     "profile-level-id": "42001f"})
@@ -214,7 +246,9 @@ class RTPVideoTransport:
             pacer = _Pacer(bps)
 
             async def _paced(data):
-                await pacer.wait(len(data))
+                delay = pacer.delay(len(data))
+                if delay > 0.002:  # 低于计时器精度就别白睡
+                    await asyncio.sleep(delay)
                 await orig(data)
 
             transport._send_rtp = _paced
@@ -315,7 +349,14 @@ class RTPVideoTransport:
                 s.close()
         except Exception:
             pass
+        guard = None
+        if isinstance(asyncio.get_running_loop(), getattr(asyncio, "ProactorEventLoop", ())):
+            guard = asyncio.create_task(_finish_udp_close(self._pc))
         try:
             await self._pc.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"  RTP close failed: {exc!r}")
+        finally:
+            if guard:
+                guard.cancel()
+                await asyncio.gather(guard, return_exceptions=True)

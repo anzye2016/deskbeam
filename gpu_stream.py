@@ -6,6 +6,7 @@ The CPU only reads the encoded H.264 bitstream from ffmpeg's stdout.
 Requires an ffmpeg binary with the matching filters/encoders.
 """
 
+import asyncio
 import ctypes
 import os
 import queue
@@ -307,7 +308,54 @@ def _popen_ffmpeg(cmd):
     return proc
 
 
-class GPUStreamer:
+def _pipe_has_video(stdout):
+    """Check the Windows pipe without consuming the first H.264 bytes."""
+    import msvcrt
+
+    available = ctypes.wintypes.DWORD()
+    handle = ctypes.wintypes.HANDLE(msvcrt.get_osfhandle(stdout.fileno()))
+    ok = ctypes.windll.kernel32.PeekNamedPipe(
+        handle, None, 0, None, ctypes.byref(available), None)
+    return bool(ok and available.value)
+
+
+class FrameSource:
+    """A producer thread and one RTP consumer. Subclasses supply read(timeout)."""
+    _waiter = None
+
+    def _put_frame(self, item):
+        if self._q.full():
+            try:
+                self._q.get_nowait()
+                self.dropped += 1
+                self.chain_broken = True  # discard dependent frames until IDR
+            except queue.Empty:
+                pass
+        self._q.put(item)
+        self.produced += 1
+        waiter = self._waiter
+        if waiter:
+            loop, ready = waiter
+            loop.call_soon_threadsafe(ready.set)
+
+    async def read_async(self):
+        if (item := self.read(0)) is not None:
+            return item
+        # Recheck after registration: the producer may have just queued a frame.
+        ready = asyncio.Event()
+        self._waiter = (asyncio.get_running_loop(), ready)
+        try:
+            if self._q.empty():
+                try:
+                    await asyncio.wait_for(ready.wait(), 0.5)
+                except asyncio.TimeoutError:
+                    return None
+            return self.read(0)
+        finally:
+            self._waiter = None
+
+
+class GPUStreamer(FrameSource):
     """Runs `ffmpeg -f lavfi -i ddagrab=... -c:v h264_nvenc -f h264 -` and
     yields encoded H.264 access units read from its stdout.
 
@@ -382,7 +430,6 @@ class GPUStreamer:
         self._q = queue.Queue(maxsize=max(4, int(round(self.fps * 0.3))))
         self._pending = None
         self._stop = threading.Event()
-        self._frame_nals = []
         self._frame_idr = False
         self.chain_broken = False
         self.produced = 0
@@ -444,6 +491,8 @@ class GPUStreamer:
                 if _ENC_ERROR_RE.search(err_buf):
                     _dbg(f"encoder {enc}: error in stderr ({err_buf[-200:].decode('utf-8','replace').strip()})")
                     failed = True
+                    break
+                if _pipe_has_video(proc.stdout):
                     break
                 time.sleep(0.02)
             if failed:
@@ -582,87 +631,86 @@ class GPUStreamer:
             return i - 1
         return i
 
+    _scan = 0
+    _nal = 0
+
     def _read_loop(self):
-        buf = b""
+        buf = bytearray()
+        chunk = memoryview(bytearray(65536))
         while not self._stop.is_set():
             try:
-                chunk = self._proc.stdout.read(65536)
+                size = self._proc.stdout.readinto(chunk)
             except Exception:
                 break
-            if not chunk:
+            if not size:
                 break
-            buf += chunk
-            buf = self._drain(buf)
+            buf.extend(chunk[:size])
+            self._drain(buf)
         self._stop.set()
 
     def _drain(self, buf):
-        frame_nals = self._frame_nals
         frame_idr = self._frame_idr
-        while True:
-            s = self._find_start(buf, 0)
-            if s == -1:
+        # Keep complete slices and the unfinished NAL in one contiguous span.
+        start = self._nal or self._find_start(buf)
+        if start < 0:
+            return
+        keep = 0 if self._nal else start
+        pos = max(start + 3, self._scan)
+        while start >= 0:
+            header = start + (4 if buf[start + 2] == 0 else 3)
+            if header >= len(buf):
                 break
-            s2 = self._find_start(buf, s + 3)
-            if s2 == -1:
+            ntype = buf[header] & 0x1F
+            # The AUD header alone closes the previous access unit. Its
+            # payload and the next start code may arrive in a later pipe read.
+            if ntype == 9 and start > keep:
+                payload = memoryview(buf)[keep:start].tobytes()
+                self._put_frame((frame_idr, payload))
+                self.produced_bytes += len(payload)
+                keep = start
+                frame_idr = False
+            end = self._find_start(buf, pos)
+            if end < 0:
                 break
-            nal = buf[s:s2]
-            buf = buf[s2:]
-            if len(nal) < 5:
-                continue
-            sc4 = nal[:4] == b"\x00\x00\x00\x01"
-            header = nal[4] if sc4 else nal[3]
-            ntype = header & 0x1F
-            if ntype == 9:  # AUD -> boundary between access units
-                if frame_nals:
-                    if self._q.full():
-                        # keep the freshest frame: drop the oldest. That drop
-                        # breaks the H.264 reference chain (surviving P-frames
-                        # referenced the dropped one) — flag it so read() skips
-                        # deltas until the next IDR instead of shipping corrupt
-                        # frames (decoder artifacts until the natural IDR).
-                        try:
-                            self._q.get_nowait()
-                            self.dropped += 1
-                            self.chain_broken = True
-                        except queue.Empty:
-                            pass
-                    payload = b"".join(frame_nals)
-                    self._q.put((frame_idr, payload))
-                    self.produced += 1
-                    self.produced_bytes += len(payload)
-                    frame_nals.clear()
-                    frame_idr = False
-                continue
-            if ntype in (1, 5, 6, 7, 8):  # slices, SEI, SPS, PPS
-                frame_nals.append(nal)
-                if ntype == 5:
-                    frame_idr = True
-        self._frame_nals = frame_nals
+            if end - start >= 5 and ntype in (1, 5, 6, 7, 8):
+                frame_idr |= ntype == 5
+            elif start == keep:
+                keep = end
+            else:
+                # Rare filler/unsupported NAL between retained slices.
+                del buf[start:end]
+                end = start
+            start, pos = end, end + 3
+        # Keep the incomplete NAL. Only the final two bytes can begin a
+        # split 00 00 01 marker. _find_start also looks back for a fourth zero.
+        if keep:
+            del buf[:keep]
+        self._nal = start - keep
+        self._scan = len(buf) - 2
         self._frame_idr = frame_idr
-        return buf
 
     # -- public API --
     def first_frame(self, timeout=2.0):
         """Wait for the first access unit, nudging the desktop (tiny window
         flash) in the background in case it is static. The first access unit
         is kept for the next read()."""
-        time.sleep(0.1)  # let the nudge window's message pump start
         start = time.monotonic()
-        next_nudge = start
-        while time.monotonic() - start < timeout:
+        # Wait for video during the message pump's original 100 ms grace.
+        next_nudge = start + 0.1
+        deadline = next_nudge + timeout
+        while time.monotonic() < deadline:
             if self._proc.poll() is not None:
                 _dbg(f"first_frame: proc exited rc={self._proc.returncode}")
                 return False
-            if self._nudge and time.monotonic() >= next_nudge:
-                self._nudge.toggle(times=1, interval=0.4)
-                next_nudge = time.monotonic() + 1.2
             try:
                 self._pending = self._q.get(timeout=0.1)
                 self._last_frame_at = time.monotonic()
                 _dbg(f"first_frame: OK after {time.monotonic()-start:.2f}s")
                 return True
             except queue.Empty:
-                continue
+                if self._nudge and time.monotonic() >= next_nudge:
+                    self._nudge.toggle(times=1, interval=0.4)
+                    next_nudge = time.monotonic() + 1.2
         _dbg(f"first_frame: TIMEOUT {timeout}s")
         return False
 
@@ -673,7 +721,8 @@ class GPUStreamer:
         deltas are discarded here (counted as dropped) and the stream restarts
         at the next IDR, so callers only ever see chain-safe frames."""
         while True:
-            if self._pending is not None:
+            pending = self._pending is not None
+            if pending:
                 item, self._pending = self._pending, None
             else:
                 try:
@@ -684,7 +733,9 @@ class GPUStreamer:
             if self.chain_broken and not is_idr:
                 self.dropped += 1
                 continue
-            if is_idr:
+            # The saved first IDR can be displayed, but predates any gap
+            # opened in the queue while the peer was negotiating.
+            if is_idr and not pending:
                 self.chain_broken = False
             self._last_frame_at = time.monotonic()
             return item
